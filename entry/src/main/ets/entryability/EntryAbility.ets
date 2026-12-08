@@ -37,19 +37,31 @@ export default class EntryAbility extends UIAbility {
       if (on) {
         TrayService.add(this.context, () => {
           this.launchTrayAbility('');
+          // 托盘进程起来后自动启动 MCP：这次启动的结果也要核对，失败了界面不能还显示运行中
+          TrayService.confirmStartAfterLaunch();
         });
       } else {
         hilog.info(0x0000, 'testTag', 'MCP off by preference: no tray this session');
       }
     });
-    // brew PATH 优先水化（brew 页勾选项）：rank 排序 + 环境页冲突检测都读静态位
-    // （审计 F7：水化异步竞态窗内 rewriteEnvBlock 会写出与开关态相反的块序——
-    //  对 on=true 补一次幂等重写，顺带清掉"重启后开关亮但文件序旧"的残留态）
+    // brew PATH 优先水化（brew 页勾选项）：首次写托管块时 eval 行的落位、环境页的 PATH 列表
+    // 都读静态位。开关开启时 Homebrew 固定排在最前：块里的 eval 行不在所有 PATH 行之后时
+    // （文件被手动改过）补一次重写；开关关闭不改文件，顺序由用户在环境变量页调整。
+    // brew 已装、终端环境却还没登记在托管块里（没有 eval 行，或者官方 eval 行写在托管块外——
+    // 用户自己装的 brew）：开关开启时在这里收进托管块并排到最后
     BrewPathPrefs.get(this.context).then((on: boolean) => {
       DevEnvPaths.brewPathPriority = on;
       AppStorage.setOrCreate('brew_path_priority', on);
-      if (on) {
-        DevEnvPaths.rewriteEnvBlock([]);
+      const state: string = DevEnvPaths.brewShellenvState();
+      if (!on) { return; }
+      if (DevEnvPaths.outsideBrewEvalCount() > 0 || state === 'none') {
+        if (!DevEnvPaths.adoptBrewShellenv(true)) {
+          hilog.warn(0x0000, 'testTag', 'brew shellenv adopt failed at startup');
+        }
+        return;
+      }
+      if (state === 'managed-before') {
+        DevEnvPaths.applyBrewPriority(true);
       }
     });
   }
@@ -213,6 +225,13 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     // Ability has brought to foreground
     hilog.info(0x0000, 'testTag', '%{public}s', 'Ability onForeground');
+    // 回前台重水化 brew PATH 优先：开关可经 MCP（托盘进程）切换，主进程的静态位
+    // 只在启动时水化会滞后（开关行显示、冲突检测、块内 eval 行落位都读它）。
+    // 托管块本身已由切换方重写，这里只对齐内存位，不再写文件
+    BrewPathPrefs.get(this.context).then((on: boolean) => {
+      DevEnvPaths.brewPathPriority = on;
+      AppStorage.setOrCreate('brew_path_priority', on);
+    });
   }
 
   onBackground(): void {

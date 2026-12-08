@@ -8,20 +8,20 @@
  * 1. python 裸名别名（§4.1）
  * 2. pip console-scripts 补链（§4.2）
  * 3. npm/npx shim（§4.3）
- * 4. ensureConanEnv()（§7.3）
- * 5. ensureBrewPathLine()（§5）
  *
- * CA bundle 维护已移除（2026-11-17 产品决策）：~/.ohpcd-ca-bundle.pem 不再生成——
+ * 注 1：brew 的终端环境注册（§5）不在自愈链里——由 brew 页 refresh()、MCP brew_install 装完回调、
+ * MCP brew_priority 拨开关时维护托管块里那一行官方 eval（DevEnvPaths.ensureBrewShellenv）。
+ * 注 2：Conan 的默认 profile 也不在自愈链里——由 Conan 页（PkgRepository.ensureConanReadyAsync）
+ * 按设备上探测到的编译器生成和修正，不在这里写固定的
+ * os=HarmonyOS / clang 12——固定的值和实际环境不符。
+ *
+ * 不维护 CA bundle：不生成 ~/.ohpcd-ca-bundle.pem——
  * DevBox 自身 HTTPS 走系统 curl（-fsS 原生验证）与 request.agent，不依赖该文件；
  * 存量文件不删不动。
  */
 
 import fs from '@ohos.file.fs';
-import { DevEnvPaths } from './DevEnvPaths';
-import { DiscoveryService } from './DiscoveryService';
 import { execSync } from 'libdevbox_native.so';
-
-const HOME = '/storage/Users/currentUser';
 
 export class DevEnvHeal {
 
@@ -43,60 +43,7 @@ export class DevEnvHeal {
    *   #!/system/bin/sh
    *   exec "<nodeBin>/node" "<npm-cli.js 绝对路径>" "$@"
    */
-  // ─── 4. Conan2 三件套（§7.3） ────────────────────────────
-
-  /**
-   * detect 后幂等自愈 conan2 配置
-   * settings_user.yml → "os:\n  HarmonyOS: null"（null！非 sub_systems）
-   * profiles/default → HarmonyOS armv8 clang 12
-   * remotes → ohpcd remote（无才加）
-   */
-  static ensureConanEnv(): void {
-    const conanDir = `${HOME}/.conan2`;
-    // 只在 conan 已装时才自愈
-    if (!DevEnvHeal.fileExists(`${HOME}/usr/local/bin/conan`)) {
-      return;
-    }
-
-    // settings_user.yml
-    const settingsPath = `${conanDir}/settings_user.yml`;
-    const settingsContent = `os:\n  HarmonyOS: null\n`;
-    DevEnvHeal.idempotentWrite(settingsPath, settingsContent);
-
-    // profiles/default
-    const profileDir = `${conanDir}/profiles`;
-    DevEnvHeal.ensureDir(profileDir);
-    const profilePath = `${profileDir}/default`;
-    const profileContent = `[settings]\nos=HarmonyOS\narch=armv8\ncompiler=clang\ncompiler.version=12\nbuild_type=Release\n`;
-    DevEnvHeal.idempotentWrite(profilePath, profileContent);
-
-    // remotes（conan remote add ohpcd ...）
-    try {
-      const r: string = execSync('conan remote list 2>/dev/null || echo ""');
-      if (r.indexOf('ohpcd') < 0) {
-        execSync(`conan remote add ohpcd ${DiscoveryService.latest().conanRemote} 2>/dev/null || true`);
-      }
-    } catch (_) {
-    }
-  }
-
   // ─── 工具方法 ─────────────────────────────────────────────
-
-  private static dirExists(path: string): boolean {
-    try {
-      return fs.statSync(path).isDirectory();
-    } catch (_) {
-      return false;
-    }
-  }
-
-  private static fileExists(path: string): boolean {
-    try {
-      return fs.accessSync(path);
-    } catch (_) {
-      return false;
-    }
-  }
 
   private static ensureDir(path: string): void {
     try {
@@ -146,69 +93,4 @@ export class DevEnvHeal {
     } catch (_) {
     }
   }
-
-  /** 先读后写幂等（内容一致跳过，不整体覆盖对方写入的） */
-  private static idempotentWrite(path: string, content: string): void {
-    try {
-      if (fs.accessSync(path)) {
-        const existing: string = fs.readTextSync(path);
-        if (existing.trim() === content.trim()) {
-          return;
-        }
-      }
-    } catch (_) {
-    }
-    DevEnvHeal.ensureDir(path.substring(0, path.lastIndexOf('/')));
-    try {
-      const wf = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
-      fs.writeSync(wf.fd, content);
-      fs.closeSync(wf);
-    } catch (e) {
-      console.error(`[DevEnvHeal] idempotentWrite ${path}: ${e}`);
-    }
-  }
-
-  /**
-   * 构建子进程环境变量（dvSpawn 协议 §5.3）
-   * 所有 GUI 任务通道统一使用
-   */
-  static buildChildEnv(): Record<string, string> {
-    const env: Record<string, string> = {};
-    // HOME 强制真实 HOME
-    env['HOME'] = HOME;
-    // PATH：brew + usr/local/bin + 动态扫描 current/bin
-    const dirs: string[] = [`${HOME}/.harmonybrew/bin`, `${HOME}/usr/local/bin`];
-    try {
-      const localDir = `${HOME}/usr/local`;
-      const entries = fs.listFileSync(localDir);
-      for (const e of entries) {
-        const currentBin = `${localDir}/${e}/current/bin`;
-        if (DevEnvHeal.dirExists(currentBin)) {
-          dirs.push(currentBin);
-        }
-      }
-    } catch (_) {
-    }
-    env['PATH'] = dirs.join(':') + ':/usr/bin:/bin';
-    // LD_LIBRARY_PATH 动态扫描
-    const libDirs: string[] = [];
-    try {
-      const localDir = `${HOME}/usr/local`;
-      const entries = fs.listFileSync(localDir);
-      for (const e of entries) {
-        const currentLib = `${localDir}/${e}/current/lib`;
-        if (DevEnvHeal.dirExists(currentLib)) {
-          libDirs.push(currentLib);
-        }
-      }
-    } catch (_) {
-    }
-    if (libDirs.length > 0) {
-      env['LD_LIBRARY_PATH'] = libDirs.join(':');
-    }
-    // HOMEBREW_USER_CONFIG_HOME 重定向（§5.3 第 5 条）
-    env['HOMEBREW_USER_CONFIG_HOME'] = `${HOME}/.harmonybrew/config`;
-    return env;
-  }
-
 }

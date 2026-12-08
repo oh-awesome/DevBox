@@ -19,6 +19,7 @@ import { BrewTapService } from '../utils/BrewTapService';
 import { BrewCatalogService, BrewFormulaInfo } from '../utils/BrewCatalogService';
 import { BrewStatsService } from '../utils/BrewStatsService';
 import { DevEnvPaths } from '../utils/DevEnvPaths';
+import { EnvFileModel } from '../utils/EnvFileModel';
 import { BrewPathPrefs } from '../utils/McpPrefs';
 import { AnsiClean } from '../utils/AnsiClean';
 import { IBestSwitch, IBestStringNumber } from '@ibestservices/ibest-ui-v2';
@@ -27,9 +28,8 @@ import { BrewEnv } from '../utils/BrewEnv';
 import { DevCommandBlock, BrewListRow } from '../common/brewcomponents';
 
 const HOME = '/storage/Users/currentUser';
-// brew 路径收编 BrewEnv（仓库实体——前缀软链会派生出残骸 Cellar，详见
-// BrewEnv.brew() 注释；与 SEALED 同源消灭双份漂移）
-const BREW = BrewEnv.brew();
+// brew 命令统一写成 SEALED 之后的 brew（官方入口，与终端同一个包目录，详见
+// BrewEnv 注释）；版本号探测不带密封环境，用官方入口的路径
 const SEALED = BrewEnv.env();
 /** 源切换键：'' = 官方源；'ohpcd' = 社区源 */
 const SRC_CORE: string = '官方源';
@@ -99,17 +99,19 @@ export struct Harmonybrew {
   @StorageLink('brewInstallSource') installSource: string = '';
   @State inlineError: string = '';
   /** brew PATH 优先（EntryAbility 水化到 AppStorage，切页不丢；
-   *  watch 同步静态位——水化晚于本页挂载时 rank 排序也能即时生效） */
+   *  watch 同步静态位——水化晚于本页挂载时块内 eval 行也能即时落位） */
   @StorageProp('brew_path_priority') @Watch('onBrewPriorityWatch') brewPriority: boolean = false;
+  /** 已装快照的纪元：MCP（托盘进程）里安装 / 卸载之后纪元会变，本页据此重新检测本体和已装列表 */
+  @StorageProp('runtime_epoch') @Watch('onEpoch') runtimeEpoch: number = 0;
   private lastPct: number = -1;
   private lastPhase: string = '';
-  // 退出码纠偏（2026-11-13 真机实证：卸载级联依赖时退出码非零但实际成功——
+  // 退出码纠偏（卸载级联依赖时退出码非零但实际成功——
   // 以列表查询为准）：失败分支后台跑 loadInstalled，查询结果若证明
   // "其实成功"（卸载的包没了 / 安装的包在了）则自动清 inlineError
   private pendingVerify: string = '';
   private pendingVerifyIsUninstall: boolean = false;
 
-  /** 本体安装收尾（installPct 回落 -1）跨实例可见——活页就地刷新（修复 #2：安装完成后本页面不刷新） */
+  /** 本体安装收尾（installPct 回落 -1）跨实例可见——活页就地刷新，安装完成后本页面随之更新 */
   private onPctWatch(): void {
     if (this.installPct < 0 && this.lastPct >= 0) { this.refresh(); }
     this.lastPct = this.installPct;
@@ -126,22 +128,50 @@ export struct Harmonybrew {
     }
   }
 
-  /** 优先位 AppStorage 变化（水化/别页切换）→ 同步 DevEnvPaths 静态 rank 位 */
+  /** 优先位 AppStorage 变化（水化/别页切换）→ 同步 DevEnvPaths 静态位（首次写入托管块时
+   *  决定 eval 行落在 PATH 行的前 / 后） */
   private onBrewPriorityWatch(): void {
     DevEnvPaths.brewPathPriority = this.brewPriority;
   }
 
-  /** 勾选切换：置静态位 + 重写托管块（.harmonybrew 段前/后置） + 持久化 */
+  /** 勾选切换。开启：Homebrew 固定排到最前（改写 ~/.zshrc 的托管块）；关闭：只记下选择，不改文件，
+   *  先后由用户在环境变量页的 PATH 列表里调整。brew 环境不区分是谁注册的：用户照官方文档自己装的
+   *  brew（eval 行写在托管块外）同样纳入管理，开启时那一行挪进托管块并排在最后。
+   *  选择在 .zshrc 这边处理成功之后才保存；保存不成功时如实提示 */
   private toggleBrewPriority(on: boolean): void {
+    const prev: boolean = DevEnvPaths.brewPathPriority;
     this.brewPriority = on;
     AppStorage.setOrCreate('brew_path_priority', on);
-    DevEnvPaths.applyBrewPriority(on);
+    DevEnvPaths.brewPathPriority = on;
     const ctx = this.getUIContext().getHostContext();
-    if (ctx) {
-      BrewPathPrefs.set(ctx, on);
+    // 拿不到应用上下文或写入失败：开关此刻已生效，但重启后会被之前保存的值覆盖
+    const save = (): void => {
+      if (ctx && BrewPathPrefs.write(ctx, on)) { return; }
+      setTimeout((): void => {
+        DevToast.fail('选择未能保存，重启应用后可能恢复为之前的设置');
+      }, 2000);
+    };
+    if (on && !EnvFileModel.applyBrewTop()) {
+      // ~/.zshrc 读不出 / 写失败：开关退回原状。这次的选择没有保存过，存储里仍是之前的值
+      this.brewPriority = prev;
+      AppStorage.setOrCreate('brew_path_priority', prev);
+      DevEnvPaths.brewPathPriority = prev;
+      DevToast.fail('改写 ~/.zshrc 失败，未开启');
+      return;
     }
-    DevToast.ok(on ? '已开启 brew 优先：brew 安装的命令将优先于其他环境'
-      : '已关闭 brew 优先');
+    save();
+    if (on) {
+      // ~/.zshrc 里 Homebrew 排在重设 PATH 的定义前面：它的目录被那一行重设掉了，不能提示已开启
+      // （与环境变量页同一判定、同一段提示）
+      const deadAt: number = EnvFileModel.brewDeadResetLine();
+      if (deadAt >= 0) {
+        DevToast.show(EnvFileModel.brewDeadText(deadAt));
+        return;
+      }
+    }
+    const registered: boolean = DevEnvPaths.brewShellenvState() !== 'none';
+    DevToast.ok(!on ? '已关闭 brew 优先'
+      : (registered ? '已开启：brew 固定排在最前' : '已开启 brew 优先，安装 brew 后生效'));
   }
 
   aboutToAppear(): void {
@@ -149,6 +179,8 @@ export struct Harmonybrew {
     const cfg = DiscoveryService.latest();
     this.tapName = cfg.brewTapName;
     this.tapRepo = cfg.brewTapRepo;
+    // 「Homebrew 优先」可能已被 MCP（托盘进程）切换：按磁盘上的值对齐页面上的开关
+    BrewPathPrefs.sync(this.getUIContext().getHostContext());
     // 双源目录：磁盘缓存秒显 + TTL 过期后台刷新（stale-while-revalidate）
     this.formulas = BrewCatalogService.core();
     this.ohpcdRows = BrewCatalogService.tap();
@@ -174,7 +206,14 @@ export struct Harmonybrew {
       this.installedPkgs = cachedInstalledPkgs;
       this.rebuildRepoRows();
     }
-    this.refresh();  // 无论缓存状态都 refresh（修复：终端装的包不显示——缓存永不失效）
+    this.refresh();  // 无论缓存状态都 refresh（否则终端装的包不显示——缓存永不失效）
+  }
+
+  /** 已装快照更新了（本进程或别的进程里安装、卸载、切换完成）：重新检测本体状态和已装列表；
+   *  开关可能刚被 MCP（托盘进程）切换，先按存储里的值对齐 */
+  private onEpoch(): void {
+    BrewPathPrefs.sync(this.getUIContext().getHostContext());
+    this.refresh();
   }
 
   // ═══ 本体状态 + 已装列表（brew list --json=v2 结构化） ═══
@@ -188,7 +227,7 @@ export struct Harmonybrew {
 
   private refresh(): void {
     const lines: string[] = [];
-    DevTask.shell(`${BREW} --version 2>/dev/null | head -1; echo '__END__'`,
+    DevTask.shell(`${BrewEnv.entry()} --version 2>/dev/null | head -1; echo '__END__'`,
       (t: string, _e: boolean) => lines.push(AnsiClean.clean(t)),
       (_ok: boolean, _d: string) => {
         const splitAt = lines.indexOf('__END__');
@@ -198,6 +237,12 @@ export struct Harmonybrew {
         if (!this.brewInstalled) {
           this.packages = [];
           this.installedPkgs = [];
+          // brew 被用户在终端手动删了（rm -rf ~/.harmonybrew）→ .zshrc 里的官方 eval 行
+          // 悬空，每开一个 shell 都报 command not found——顺手摘掉。brew 回来后下方 sync 会重新注册
+          if ((DevEnvPaths.brewEvalLineCount() > 0 || DevEnvPaths.outsideBrewEvalCount() > 0) &&
+            !DevEnvPaths.stripBrewEnv()) {
+            DevToast.fail('清理 ~/.zshrc 里的 brew 环境行失败，请重试');
+          }
         }
         cachedBrewScanned = true;
         cachedBrewInstalled = this.brewInstalled;
@@ -212,21 +257,25 @@ export struct Harmonybrew {
   }
 
   /**
-   * brew 环境注册到终端（用户定案方案）：执行 brew shellenv 捕获真实输出
-   * （HOMEBREW_PREFIX/CELLAR/REPOSITORY、MANPATH、INFOPATH 全量），非 PATH
-   * 变量落 ohpcd devenv 托管块 + PATH 段进 rank 体系——用户新开终端 brew
-   * 直接可用，替代官方"手动加 eval 行"姿势（静态、随块管理、卸载摘除）。
+   * brew 环境注册到终端（不解析、不缓存 brew 值）。
+   * 托管块内写一行 eval（brew shellenv 现算），PATH 与 HOMEBREW 系列、
+   * MANPATH、INFOPATH 全部由它提供。不用"捕获输出静态化"的写法（那种写法的 PATH
+   * 段是手工清单，fork 加 sbin 后即漏段）。
+   * 同时承担存量迁移：已发布版本写的静态 HOMEBREW_* 行 + brew PATH 段
+   * 会被 ensureBrewShellenv 先清后写。幂等：块内无残留、注册态自洽时跳过。
+   * 用户自己装的 brew 环境（官方 eval 行写在托管块外）在这里收进托管块。
    */
   private syncBrewShellenv(): void {
-    if (DevEnvPaths.brewEnvComplete()) { return; }   // 幂等守卫（自愈补漏）
-    const lines: string[] = [];
-    DevTask.shell(`${SEALED} '${BREW}' shellenv 2>/dev/null`,
-      (t: string, _e: boolean) => { if (t.trim() !== '') { lines.push(t.trim()); } },
-      (ok: boolean, _d: string) => {
-        if (ok && lines.length > 0) {
-          DevEnvPaths.ensureBrewShellenv(lines);
-        }
-      });
+    if (!DevEnvPaths.brewEnvNeedsSync()) { return; }   // 幂等守卫（自愈补漏）
+    try {
+      // 读不出/写入失败/写完状态不自洽（已回滚）→ 如实提示，不留"看似已同步"的假象
+      if (!DevEnvPaths.ensureBrewShellenv()) {
+        DevToast.fail('同步 brew 环境到 ~/.zshrc 失败，请重试');
+      }
+    } catch (e) {
+      console.error(`[HarmonyBrew] syncBrewShellenv: ${e}`);
+      DevToast.fail('同步 brew 环境到 ~/.zshrc 失败，请重试');
+    }
   }
 
   /** 结构化已装列表；--json 不被 fork 支持时退回裸名列表（兼容兜底） */
@@ -266,12 +315,12 @@ export struct Harmonybrew {
 
   /** 兜底：brew list 裸名（无版本/时间——OHOS fork 不支持 --json=v2） */
   private fallbackListPlain(): void {
-    // 真机实测（2026-11-13）：fork 的裸 list 是列式空格分隔——
+    // fork 的裸 list 是列式空格分隔——
     // "==> Formulae" 段头 + "lz4  muslext  xz  zstd" 一行多包。
     // 按整行包名正则会把多包行整行丢弃 → 收集后逐行分词：
     // 段头行跳过、其余按空白切 token、包名格式校验（过滤进度条/统计行）、去重
     const chunks: string[] = [];
-    DevTask.shell(`${SEALED} '${BREW}' list 2>/dev/null`,
+    DevTask.shell(`${SEALED} brew list 2>/dev/null`,
       (t: string, _e: boolean) => {
         const clean: string = AnsiClean.clean(t);
         if (clean.trim() !== '') { chunks.push(clean); }
@@ -324,12 +373,12 @@ export struct Harmonybrew {
     if (this.installBusy) { return; }
     this.installBusy = true;
     this.installLog = ['$ ' + DiscoveryService.latest().brewInstallScript];
-    // 原样执行发现服务下发的命令（平台事实：系统 curl 可直接过 TLS——此前 (60) 是
+    // 原样执行发现服务下发的命令（平台事实：系统 curl 可直接过 TLS——出现 (60) 说明是
     // 我们装的工具 curl 影子化 bare 命令；系统 /usr/bin/zsh 为真 zsh。环境钉死后
     // 命令内部所有解析都是系统版本）：
-    //   export HOME + PATH='/usr/bin:/bin'（防已装工具影子化 zsh/curl——真机实证
+    //   export HOME + PATH='/usr/bin:/bin'（防已装工具影子化 zsh/curl——否则
     //   brew 自检 zsh 命中我们装的 bash → "Zsh is required"）
-    //   成败按 refresh 实测状态判定（curl 失败时 zsh -c "" 退出码 0——直灌形态固有）
+    //   成败按 refresh 实际探测到的状态判定（curl 失败时 zsh -c "" 退出码 0——直灌形态固有）
     const cmd: string = DiscoveryService.latest().brewInstallScript;
     this.installPct = 2;
     this.installStage = '准备下载…';
@@ -426,12 +475,17 @@ export struct Harmonybrew {
         (_ok: boolean, _d: string) => {
           this.installBusy = false;
           this.updateTarget = '';
-          // 终端环境同步摘除（托管块的 HOMEBREW_*/MANPATH/INFOPATH 行 + PATH 段）
-          DevEnvPaths.stripBrewEnv();
-          // 审计 F-P0-2：重置 tap 信任标记（~/.harmonybrew 删了但标记还在
+          // 终端环境同步摘除（.zshrc 里的官方 eval 行，不分写在托管块内还是块外；
+          // 存量用户的静态 HOMEBREW_* 行与 .harmonybrew PATH 段一并清掉）
+          const stripped: boolean = DevEnvPaths.stripBrewEnv();
+          // 重置 tap 信任标记（~/.harmonybrew 删了但标记还在
           // → 重装后 ensureApplied 早退 → 社区 tap 永不重建 → 社区源全灭）
           BrewTapService.reset();
-          DevToast.ok($r('app.string.harmonybrew_3'));
+          if (!stripped) {
+            DevToast.fail('HarmonyBrew 已卸载，但 ~/.zshrc 里的 brew 环境行清理失败，请重试或手动删除');
+          } else {
+            DevToast.ok($r('app.string.harmonybrew_3'));
+          }
           this.refresh();
         });
     }, '确认卸载');
@@ -442,10 +496,10 @@ export struct Harmonybrew {
   /** 检查更新 / 全部升级 */
   private brewUpdate(doUpdate: boolean): void {
     if (this.installBusy) { return; }   // disabled 已拦截——防御双保险
-    // 密封环境 + 绝对路径（DevTask shell 不读 .zshrc，裸调 brew 不在 PATH）；
+    // 密封环境（DevTask shell 不读 .zshrc，PATH 里没有 brew；eval 官方 shellenv 之后才有）；
     // 不接管道——tail 会吞退出码，失败也会被报成“已是最新”
     const verb: string = doUpdate ? 'upgrade' : 'update';
-    const cmd: string = `export HOME='${HOME}' PATH='/usr/bin:/bin'; '${BREW}' ${verb} 2>&1`;
+    const cmd: string = `${SEALED} brew ${verb} 2>&1`;
     this.installBusy = true;
     this.updateTarget = doUpdate ? 'update' : 'check';
     this.installLog = [`$ brew ${verb}`];
@@ -493,11 +547,11 @@ export struct Harmonybrew {
         this.inlineError = '安装超时（>300 秒）——bottle 可能不存在或无编译工具链';
       }
     }, 310000);
-    // -y 预答：fork 对带依赖的安装弹 [y/n] 确认（真机实证 jq/oniguruma、
+    // -y 预答：fork 对带依赖的安装弹 [y/n] 确认（如 jq/oniguruma、
     // zstd+3依赖；无依赖包不弹）——app 侧 execAsync 无 stdin。BrewUI 对照：
     // macOS 官方 brew 无此提示、GUI 点击即确认（安装无弹窗）；fork 的 -y
-    // 是官方机制（真机 2026-11-13 实证 `brew install zstd -y` 全程无交互）
-    DevTask.shell(`${SEALED} '${BREW}' install ${name} -y 2>&1`,
+    // 是官方机制（`brew install zstd -y` 全程无交互）
+    DevTask.shell(`${SEALED} brew install ${name} -y 2>&1`,
       (t: string, _e: boolean) => {
         const clean: string = AnsiClean.clean(t);   // 剥 ANSI 色码（BrewUI ANSIParser 移植）
         // 诊断：安装输出打到 hilog（用户排查 lz4/zstd 安装问题）
@@ -528,7 +582,7 @@ export struct Harmonybrew {
           this.installPhase = '';
           this.installSource = '';
           this.inlineError = this.installLog.length > 0 ? this.installLog[this.installLog.length - 1] : '安装失败';
-          // 退出码非零≠真失败（级联/告警路径实测会谎报）——后台跑列表以查询
+          // 退出码非零≠真失败（级联/告警路径会谎报）——后台跑列表以查询
           // 为准：若包实际已装，settlePendingVerify 自动撤销这条失败提示
           this.pendingVerify = name;
           this.pendingVerifyIsUninstall = false;
@@ -545,7 +599,7 @@ export struct Harmonybrew {
       this.installPhase = `uninstall:${name}`;
       this.inlineError = '';
       this.installLog = [`$ brew uninstall ${name}`];
-      DevTask.shell(`${SEALED} '${BREW}' uninstall ${name} 2>&1`,
+      DevTask.shell(`${SEALED} brew uninstall ${name} 2>&1`,
         (t: string, _e: boolean) => {
           const clean: string = AnsiClean.clean(t);
           if (clean.trim() !== '') { this.installLog.push(clean); }
@@ -563,7 +617,7 @@ export struct Harmonybrew {
           } else {
             this.installPhase = '';
             this.inlineError = this.installLog.length > 0 ? this.installLog[this.installLog.length - 1] : '卸载失败';
-            // 退出码非零≠真失败（级联依赖卸载实测退出非零但已卸）——后台
+            // 退出码非零≠真失败（级联依赖卸载会退出非零但已卸）——后台
             // 列表校准：包已消失则 settlePendingVerify 清残留错误并刷新列表
             this.pendingVerify = name;
             this.pendingVerifyIsUninstall = true;
@@ -580,7 +634,7 @@ export struct Harmonybrew {
     this.installPhase = `upgrade:${name}`;
     this.inlineError = '';
     this.installLog = [`$ brew upgrade ${name}`];
-    DevTask.shell(`${SEALED} '${BREW}' upgrade ${name} -y 2>&1`,
+    DevTask.shell(`${SEALED} brew upgrade ${name} -y 2>&1`,
       (t: string, _e: boolean) => {
         const clean: string = AnsiClean.clean(t);   // 剥 ANSI 色码（BrewUI ANSIParser 移植）
         // 诊断：安装输出打到 hilog（用户排查 lz4/zstd 安装问题）
@@ -611,7 +665,7 @@ export struct Harmonybrew {
       this.installPhase = 'upgradeAll';
       this.inlineError = '';
       this.installLog = ['$ brew upgrade'];
-      DevTask.shell(`${SEALED} '${BREW}' upgrade -y 2>&1`,
+      DevTask.shell(`${SEALED} brew upgrade -y 2>&1`,
         (t: string, _e: boolean) => {
           if (t.trim() !== '') {
             this.installLog.push(t);
@@ -971,7 +1025,7 @@ export struct Harmonybrew {
             if (this.tapRepo !== '') {
               DevKVRow({ k: 'Tap 仓库', v: this.tapRepo, copyable: true, mono: true })
             }
-            // PATH 优先开关（brew 段前置——brew 安装的命令优先于其他环境命中）
+            // PATH 优先开关（开=Homebrew 固定排在最前）
             Row({ space: 10 }) {
               Text($r('app.string.harmonybrew_10'))
                 .fontSize(DevTheme.FS_BODY)
@@ -1372,7 +1426,7 @@ export struct Harmonybrew {
   }
 
   /** 已装包的目录信息（详情富化/行描述用；未收录返回 null） */
-  /** 目录索引（懒建 Map——真机实证点击卡顿根因：线性扫 4721 formula ×
+  /** 目录索引（懒建 Map——点击卡顿的根因是线性扫 4721 formula ×
    *  详情 18 处 + 已装行 desc 12 处 ≈ 每渲染 14 万次比较）。签名 = 双目录
    *  长度：读长度即注册 @State 属性依赖——目录到达/更新自动失效重建，
    *  详情与行刷新语义不变 */

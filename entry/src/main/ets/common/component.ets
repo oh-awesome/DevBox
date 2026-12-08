@@ -20,6 +20,7 @@ import { RuntimeMgr } from '../utils/RuntimeMgr';
 import { TaskQueue } from '../utils/TaskQueue';
 import { FeatureScope } from '../utils/FeatureScope';
 import { TrayService } from '../utils/TrayService';
+import { ServicePorts } from '../utils/ServicePorts';
 import { promptAction } from '@kit.ArkUI';
 import { RepoVersion } from '../utils/ArtifactsRepo';
 import fs from '@ohos.file.fs';
@@ -51,18 +52,27 @@ export function copyText(text: string): void {
   }
 }
 
+/** 提示停留多久：文字越长留得越久。环境变量页拦下操作时说明原因的提示常有五六十字，固定 1.8 秒读不完。
+ *  超过 12 字的部分按每字 90 毫秒加长，最多 6 秒；资源引用取不到字数，按 base 显示 */
+function toastDuration(message: string | Resource, base: number): number {
+  if (typeof message !== 'string') {
+    return base;
+  }
+  return Math.min(6000, base + Math.max(0, message.length - 12) * 90);
+}
+
 /** 统一 Toast（message 支持 string 与 Resource——文案资源化后 $r 引用可直接传入） */
 export class DevToast {
   static show(message: string | Resource): void {
-    IBestToast.show({ message: message, duration: 1800, position: 'center' });
+    IBestToast.show({ message: message, duration: toastDuration(message, 1800), position: 'center' });
   }
 
   static ok(message: string | Resource): void {
-    IBestToast.show({ type: 'success', message: message, duration: 1800, position: 'center' });
+    IBestToast.show({ type: 'success', message: message, duration: toastDuration(message, 1800), position: 'center' });
   }
 
   static fail(message: string | Resource): void {
-    IBestToast.show({ type: 'fail', message: message, duration: 2400, position: 'center' });
+    IBestToast.show({ type: 'fail', message: message, duration: toastDuration(message, 2400), position: 'center' });
   }
 }
 
@@ -100,7 +110,7 @@ export class DevConfirm {
 
   /**
    * 多选项确认（系统原生三按钮竖线形态，与 show/danger 同一视觉规范——
-   * 自绘 CustomDialog 做多选项曾致风格不一致，用户反馈统一到系统弹窗）。
+   * 统一用系统弹窗，避免自绘 CustomDialog 造成风格不一致）。
    * choices：[{text, danger}]（最多 3 项，系统 showDialog 上限）；onChoice 回调所选下标（-1=取消/关闭）
    */
   static choice(title: string, message: string,
@@ -444,7 +454,7 @@ export struct DevChip {
       .fontWeight(FontWeight.Medium)
       .fontFamily(this.mono ? DevTheme.MONO_FONT : '')
       .fontColor(this.toneColor())
-      .height(32)   // 触控目标 ≥32vp（审计 U-P1-1 统一提升）
+      .height(32)   // 触控目标 ≥32vp
       .padding({ left: 8, right: 8 })
       .borderRadius(DevTheme.RADIUS_XS)
       .backgroundColor(this.toneBg())
@@ -530,6 +540,8 @@ export struct DevTerm {
 
 // ─── 7. 命令行展示（含复制） ─────────────────────────────────
 
+/** 单行命令展示。配色随主题：淡主色底、正文色的命令——与 brew 页的 DevCommandBlock 同一套。
+ *  不用终端色板（BG_TERM 是固定深色，浅色主题下会成为页面里的黑块） */
 @Component
 export struct DevCmdLine {
   @StorageProp('themeMode') themeReact: string = 'dark';
@@ -541,20 +553,18 @@ export struct DevCmdLine {
       Text(this.label !== '' ? this.label : '$')
         .fontSize(DevTheme.FS_CAPTION)
         .fontFamily(DevTheme.MONO_FONT)
-        .fontColor(DevTheme.SUCCESS)
+        .fontColor(DevTheme.TEXT_TERTIARY)
       Text(this.cmd)
         .fontSize(DevTheme.FS_CAPTION)
         .fontFamily(DevTheme.MONO_FONT)
-        .fontColor(DevTheme.TEXT_SECONDARY)
+        .fontColor(DevTheme.TEXT_PRIMARY)
         .layoutWeight(1)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
       Text($r('app.string.brewcomponents_2'))
         .fontSize(DevTheme.FS_CAPTION)
-        .fontColor(DevTheme.TEXT_TERTIARY)
+        .fontColor(DevTheme.PRIMARY)
         .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-        .borderRadius(DevTheme.RADIUS_XS)
-        .backgroundColor(DevTheme.BG_MUTED)
         .onClick(() => {
           copyText(this.cmd);
         })
@@ -562,7 +572,7 @@ export struct DevCmdLine {
     .width('100%')
     .padding({ left: 12, right: 8, top: 8, bottom: 8 })
     .borderRadius(DevTheme.RADIUS_MD)
-    .backgroundColor(DevTheme.BG_TERM)
+    .backgroundColor(DevTheme.BG_ACCENT_PRIMARY)
   }
 }
 
@@ -862,8 +872,8 @@ export struct DevBtn {
   }
 
   private h(): number {
-    // 审计 U-P1-1：触控目标 PC 底线 32vp（主操作≥40）——mini/small 此前
-    // 26/28 低于自定 ≥28 规则，统一提升
+    // 触控目标 PC 底线 32vp（主操作≥40）——mini/small 统一取 32，
+    // 同时满足自定 ≥28 规则
     if (this.buttonSize === 'mini') {
       return 32;
     }
@@ -1135,11 +1145,13 @@ export struct DevSideNav {
       { key: 'go', label: 'Go' },
       { key: 'php', label: 'PHP' },
     ];
-    // Ruby/Bun 商用发布不带（FeatureScope.RUBY_BUN=true 即恢复；2026-11-11 范围决策）
+    // Ruby/Bun 商用发布不带（FeatureScope.RUBY_BUN=true 即恢复）
     if (FeatureScope.RUBY_BUN) {
       items.push({ key: 'ruby', label: 'Ruby' });
       items.push({ key: 'bun', label: 'Bun' });
     }
+    // C / C++ 不是版本化运行时，工具链集中在本页安装（pages/cpp_manager.ets）
+    items.push({ key: 'cpp', label: 'C / C++' });
     return items;
   }
 
@@ -1168,7 +1180,7 @@ export struct DevSideNav {
 
   @Builder
   navItem(entry: NavEntry, indent: boolean) {
-    // P0 修复：选中态字号/字重/行高不变——仅文字转 PRIMARY + 橙底
+    // 选中态字号/字重/行高不变——仅文字转 PRIMARY + 橙底
     // （原 13→16+Bold 跳变导致下方条目位移 7px，DESIGN.md sidebar-item 规范）
     Text(entry.label)
       .fontSize(DevTheme.FS_H2)
@@ -1424,15 +1436,33 @@ export struct DevTipsDialog {
 @CustomDialog
 export struct DevFeedbackDialog {
   @Prop appVersion: string;
-  /** 反馈成功后的 issue 链接（父 Index 传入——提交成功即展示） */
+  /** 上一次反馈的 issue 链接（父 Index 传入，再次打开弹窗时仍可见） */
   @Prop issueUrl: string;
   @Prop issueLinkVisible: boolean;
   @State typeIdx: number = 0;
   @State title: string = '';
   @State body: string = '';
   @State submitting: boolean = false;
+  /** 本次提交的结果：成功得到的 issue 链接 / 失败原因（空串 = 还没有结果） */
+  @State doneUrl: string = '';
+  @State failMsg: string = '';
+  /** 窗口已关闭：提交结果回来后不再更新它的状态 */
+  private closed: boolean = false;
   controller?: CustomDialogController;
-  onSubmit: (typeIdx: number, title: string, body: string) => boolean = () => true;
+  /** 提交反馈，结果经 done 回调带回：成功 =（true, '', issue 链接），失败 =（false, 原因, ''）。
+   *  提交期间窗口保持打开；失败时已填的内容留在窗口里，可以直接重试 */
+  onSubmit: (typeIdx: number, title: string, body: string,
+    done: (ok: boolean, msg: string, url: string) => void) => void = () => {};
+
+  aboutToDisappear(): void {
+    this.closed = true;
+  }
+
+  /** 窗口里展示的 issue 链接：本次提交得到的，没有则是打开窗口时带入的上一次的 */
+  private linkUrl(): string {
+    if (this.doneUrl !== '') { return this.doneUrl; }
+    return this.issueLinkVisible ? this.issueUrl : '';
+  }
 
   build() {
     DevDialogPanel({
@@ -1497,12 +1527,12 @@ export struct DevFeedbackDialog {
         .backgroundColor(DevTheme.BG_SUBTLE)
         .alignItems(HorizontalAlign.Start)
 
-        if (this.issueLinkVisible && this.issueUrl !== '') {
+        if (this.linkUrl() !== '') {
           Row({ space: 8 }) {
             Text($r('app.string.component_14'))
               .fontSize(DevTheme.FS_CAPTION)
               .fontColor(DevTheme.TEXT_TERTIARY)
-            Text(this.issueUrl)
+            Text(this.linkUrl())
               .fontSize(DevTheme.FS_CAPTION)
               .fontColor(DevTheme.INFO)
               .layoutWeight(1)
@@ -1513,7 +1543,7 @@ export struct DevFeedbackDialog {
                   const ctx = getContext(this) as common.UIAbilityContext;
                   ctx.startAbility({
                     action: 'ohos.want.action.viewData',
-                    uri: this.issueUrl,
+                    uri: this.linkUrl(),
                   } as Want);
                 } catch (_) {
                 }
@@ -1522,7 +1552,7 @@ export struct DevFeedbackDialog {
               .fontSize(DevTheme.FS_CAPTION)
               .fontColor(DevTheme.INFO)
               .onClick(() => {
-                const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.issueUrl);
+                const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.linkUrl());
                 pasteboard.getSystemPasteboard().setData(data);
                 DevToast.ok($r('app.string.component_15'));
               })
@@ -1533,12 +1563,23 @@ export struct DevFeedbackDialog {
           .backgroundColor(DevTheme.BG_ACCENT_SUCCESS)
         }
 
+        if (this.failMsg !== '') {
+          Text(this.failMsg)
+            .fontSize(DevTheme.FS_CAPTION)
+            .fontColor(DevTheme.DANGER)
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .borderRadius(DevTheme.RADIUS_MD)
+            .backgroundColor(DevTheme.BG_ACCENT_DANGER)
+        }
+
         Column() {
           DevBtn({
             text: this.submitting ? '提交中…' : '提交反馈',
             buttonSize: 'normal',
             loading: this.submitting,
             onTap: () => {
+              if (this.submitting) { return; }
               if (this.title.trim().length === 0) {
                 DevToast.show($r('app.string.component_16'));
                 return;
@@ -1548,11 +1589,18 @@ export struct DevFeedbackDialog {
                 return;
               }
               this.submitting = true;
-              const ok = this.onSubmit(this.typeIdx, this.title.trim(), this.body.trim());
-              this.submitting = false;
-              if (ok) {
-                this.controller?.close();
-              }
+              this.failMsg = '';
+              this.doneUrl = '';
+              this.onSubmit(this.typeIdx, this.title.trim(), this.body.trim(),
+                (ok: boolean, msg: string, url: string) => {
+                  if (this.closed) { return; }
+                  this.submitting = false;
+                  if (ok) {
+                    this.doneUrl = url;
+                  } else {
+                    this.failMsg = msg;
+                  }
+                });
             },
           })
         }
@@ -1572,10 +1620,10 @@ export struct DevFeedbackDialog {
 
 // ─── 23. 版本行（FlyEnv 对齐 A2-A6） ────────────────────────
 
-// ─── 23-0. 行内进度公共组件（DevVersionRow / DevPkgRow 共用；组件审查重构①） ──
+// ─── 23-0. 行内进度公共组件（DevVersionRow / DevPkgRow 共用） ──────────────────────────
 // 视觉以 DevVersionRow 现版为准：Loading + 4 高全圆角轨道 + 渐变填充 +
 // 发光 shadow + 200ms EaseOut 宽度动画——抽取后语言行/包行视觉永久对齐
-// （此前 PkgRow 注释写"同款"实则缺 shadow/动画，两处 ~70 行逐行重复）。
+// （语言行与包行各写一份会重复 ~70 行，且容易漏掉 shadow/动画而视觉不一致）。
 
 @Component
 export struct DevRowProgress {
@@ -1644,8 +1692,8 @@ export interface DevVersionData {
   sizeLabel: string;        // 体积（可装区）
   installed: boolean;       // 已装
   active: boolean;          // 当前活跃
-  alias: string;            // 别名（A3，桩展示）
-  progress: number;         // 行内进度 0-100（A6；-1 无进度）
+  alias: string;            // 别名（仅展示）
+  progress: number;         // 行内进度 0-100（-1 表示无进度）
   downloadedLabel?: string; // 已下载字节数（人读格式，如 78.1M；安装中才有值）
   busyAction?: string;      // busy 行的动作类型（'install'|'uninstall'——卸载中真红/取消灰的分据）
 }
@@ -1661,7 +1709,7 @@ export struct DevVersionRow {
   };
   onSetActive: () => void = () => {
   };
-  /** 安装/卸载进行中取消（P0：大包 2GB 下载半路可停，断点保留） */
+  /** 安装/卸载进行中取消（P0：大包 2GB 下载半路可停；下载中取消会删除已下载的部分） */
   onCancel: () => void = () => {
   };
   onUninstall: () => void = () => {
@@ -1730,8 +1778,8 @@ export struct DevVersionRow {
             },
           })
         } else if (this.busy()) {
-          // 进行中：可取消（大包耗时半路可停；断点保留重装续传——按钮反转成取消）
-          // 显式动作类型判定（busyLabel 是百分比数字，含'卸载'判定为死代码——组件审查 P0-1）
+          // 进行中：可取消（大包耗时半路可停；下载中取消会删除已下载的部分——按钮反转成取消）
+          // 显式动作类型判定（busyLabel 是百分比数字，含'卸载'判定为死代码）
           DevBtn({
             text: this.data.busyAction === 'uninstall' ? '卸载中…' : '取消',
             buttonSize: 'mini',
@@ -1740,7 +1788,7 @@ export struct DevVersionRow {
             danger: this.data.busyAction === 'uninstall',   // 卸载中=红（破坏性）；安装取消=中性
             onTap: () => {
               if (this.data.busyAction !== 'uninstall') {
-                this.onCancel();   // 卸载不可取消（rm 半路目录状态不可控）；安装可取消（断点保留）
+                this.onCancel();   // 卸载不可取消（rm 半路目录状态不可控）；安装可取消
               }
             },
           })
@@ -1833,7 +1881,7 @@ export struct DevPkgRow {
   build() {
     Column({ space: 2 }) {
       Row({ space: 8 }) {
-        // ── 左：名称（审计 P1：加 maxLines+Ellipsis 防长名被固定行高裁切） ──
+        // ── 左：名称（加 maxLines+Ellipsis 防长名被固定行高裁切） ──
         Text(this.data.name)
           .fontSize(DevTheme.FS_H3)
           .fontWeight(FontWeight.Medium)
@@ -1895,7 +1943,7 @@ export struct DevPkgRow {
 
         if (this.data.installed && this.data.ver !== '') {
           if (this.data.hasMultiVer) {
-            // 已装 + 多版本：版本号可点切换（装了 latest 想换其它版本不必卸载重装——用户反馈）
+            // 已装 + 多版本：版本号可点切换（装了 latest 想换其它版本不必卸载重装）
             Text(`已装 ${this.data.ver} ▾`)
               .fontSize(DevTheme.FS_CAPTION)
               .fontColor(DevTheme.DANGER)
@@ -1971,7 +2019,7 @@ export struct DevPkgRow {
       .width('100%')
 
       // 行内进度（DevRowProgress 公共组件——与 DevVersionRow 视觉永久对齐：
-      // 此前缺发光 shadow 与 200ms 宽度动画，注释却写"同款"）
+      // 自带发光 shadow 与 200ms 宽度动画）
       if (this.busy()) {
         DevRowProgress({
           progress: this.data.progress,
@@ -1993,7 +2041,7 @@ export struct DevPkgRow {
 
 // ─── 23C. 可折叠包分组（已安装/未安装区域共用；折叠按钮在顶部标题行） ──
 
-// ─── 24. 语言运行时页模板（FlyEnv 对齐 A1 四分栏 + A5 源；新语言配置化打桩） ──
+// ─── 24. 语言运行时页模板（FlyEnv 对齐：四分栏 + 源；新语言按配置生成） ──
 
 export interface LangTabSpec {
   label: string;
@@ -2096,7 +2144,10 @@ export struct LangRuntimePage {
     this.queueRev += 1;
   }
 
-  /** 本版本任一动作（install/activate/uninstall）在 G1 队列的位次：-1 不在队；0 running；n>0 第 n 位 */
+  /** 本版本任一动作（install/activate/uninstall）在 G1 队列的位次：-1 不在队；0 running；n>0 第 n 位。
+   *  位次只数运行时组内的任务：snapshot 把 pip / npm 组的任务也拼在一起，拿跨组的下标当位次时，
+   *  pip 组有任务在前，运行中的安装会被算成"排队第 2 位"——行上摆出排队文案，取消按钮走的却是
+   *  运行中取消 */
   private queuePosOf(v: DevVersionData): number {
     const ids: string[] = [
       `install_${this.pkgKey()}_${v.ver}`,
@@ -2104,8 +2155,11 @@ export struct LangRuntimePage {
       `uninstall_${this.pkgKey()}_${v.ver}`,
     ];
     const snap = TaskQueue.snapshot();
+    let pos: number = -1;
     for (let i = 0; i < snap.length; i++) {
-      if (snap[i].group === 'runtime' && ids.indexOf(snap[i].id) >= 0) { return i; }
+      if (snap[i].group !== 'runtime') { continue; }
+      pos++;
+      if (ids.indexOf(snap[i].id) >= 0) { return pos; }
     }
     return -1;
   }
@@ -2188,6 +2242,44 @@ export struct LangRuntimePage {
     return q > 0 ? `排队中（第 ${q} 位）` : (q === 0 ? '准备中…' : '');
   }
 
+  /** 任务回执上屏。安装记录没写成的回执（已安装但登记失败：…）带账本文件路径和底层原因，
+   *  原样弹出用户看不懂也无处下手——换成能照做的提示：安装的回执要先卸载再重新安装才会重新
+   *  写安装记录（已装的行没有安装按钮，直接"重新安装"做不到）；切换的回执再切换一次就会重写
+   *  安装记录，不必卸载重装。账本写不进去多半是磁盘满 */
+  private toastReceipt(msg: string): void {
+    if (RuntimeMgr.ledgerFailed(msg)) {
+      // 账本"读不出"（文件在却读不了 / 内容不是合法账本）时重装、重切换同样登记不上——账本写入
+      // 都是先读后写；该做的是检查账本文件本身，不能说"重新安装可修复"。
+      // 账本路径已在回执原文里（安装账本读取失败：<路径>），这里不重复拼一遍
+      const switched: boolean = msg.startsWith('已切换但登记失败');
+      const retry: string = switched ? '重新切换' : '重新安装';
+      DevToast.show(RuntimeMgr.ledgerUnreadable(msg)
+        ? `${msg}。${retry}无法修复安装记录：请检查安装账本文件是否可读、内容是否完整`
+        : (switched
+          ? `${msg}。重新切换一次可修复安装记录（仍失败请检查磁盘空间）`
+          : `${msg}。先卸载再重新安装可修复安装记录（仍失败请检查磁盘空间）`));
+      return;
+    }
+    DevToast.show(msg);
+  }
+
+  /** 任务收尾时复位本版本的忙碌显示——前提是这个版本没有别的动作在跑或在排队（否则显示是那个
+   *  动作的，不动它）。适用三类回执：排队中的动作被移出队列（之后不再有进度回调，不复位行就一直
+   *  是"排队中"）；正常完成（只清自己的，A 完成时忙碌版本可能已是接棒的 B）；同一任务已在队列里
+   *  （安装进行中又点了一次安装：那个任务还在跑，显示是它的）。
+   *  （不能一律先清再判是不是被移出的任务：那样清掉的是正在跑的那个动作的显示；
+   *  "已在队列里"的回执也不清忙碌显示） */
+  private clearBusyIfIdle(v: DevVersionData): void {
+    if (this.queuePosOf(v) >= 0) { return; }                      // 同版本还有动作在跑 / 在排队
+    // 显示的是别的版本的（接棒的任务）时不动它；没有显示任何忙碌版本时，残留的进度字段照常清掉
+    if (this.busyVer !== '' && this.busyVer !== v.ver) { return; }
+    this.busyVer = '';
+    this.busyPct = -1;
+    this.busyText = '';
+    this.busyDl = '';
+    this.busyAction = '';
+  }
+
   private doInstall(v: DevVersionData): void {
     // P1 分队列：busy 时入队（TaskQueue 接管）——前置守卫去掉
     const rv: RepoVersion | null = this.findRepo(v.ver);
@@ -2198,6 +2290,10 @@ export struct LangRuntimePage {
     // busyVer 不前置覆盖（通用工具页同坑：A 完成清 busyVer 时 B 可能已接棒被误清）；
     // 排队行由 queueRev+queuePosOf 渲染，running 行由 claim（onBusyChange）+进度回调驱动
     RuntimeMgr.install(this.pkgKey(), rv, (pct: number, text: string) => {
+      // 自锚只在轮到本任务跑时做（busyTask 就是它）：入队提示也走这个回调，那时忙碌显示属于
+      // 正在跑的那个任务，不能被排队任务的"已加入队列"顶掉——无条件自锚的话，正在跑的版本
+      // 会显示成排队版本，直到它的下一次进度回调
+      if (RuntimeMgr.busyTask !== `${this.pkgKey()}|${v.ver}`) { return; }
       this.busyVer = v.ver;   // 自锚（syncBusy 万一没接住——页面重建等场景）
       this.busyAction = 'install';
       this.busyPct = pct;
@@ -2205,18 +2301,22 @@ export struct LangRuntimePage {
       const dm = text.match(/(\d+(?:\.\d+)?M\/\d+M)/);
       this.busyDl = dm !== null ? dm[1] : '';
     }, (ok: boolean, msg: string) => {
-      if (this.busyVer === v.ver) {   // 只清自己的 busy（A 完成时 busyVer 可能已是接棒的 B）
-        this.busyVer = '';
-        this.busyPct = -1;
-        this.busyText = '';
-        this.busyDl = '';
-        this.busyAction = '';
+      // 排队中被取消（任务已移出队列）：不弹回执——取消动作自己有提示。忙碌显示按"同版本还有没有
+      // 别的动作"决定是否复位（clearBusyIfIdle）
+      if (RuntimeMgr.dropped(msg)) {
+        this.clearBusyIfIdle(v);
+        this.refresh();
+        return;
       }
-      DevToast.show(msg);
+      // 只清自己的忙碌显示（A 完成时 busyVer 可能已是接棒的 B）。同一任务已在队列里时（安装进行中
+      // 又点了一次安装）不清：那个任务还在跑，显示是它的
+      this.clearBusyIfIdle(v);
+      this.toastReceipt(msg);
       this.refresh();
-      // 装完首配提示（用户反馈：干净环境装完 python 应提示配源）：
+      // 装完首配提示（干净环境装完 python 应提示配源）：
       // pip 源未配置（provision 未写或无推荐源）→ 询问是否立即配置 → 跳镜像管理 tab
-      if (ok && this.pkgKey() === 'python') {
+      // （装上了但安装账本没写成也算装完——运行时文件都在）
+      if ((ok || RuntimeMgr.ledgerFailed(msg)) && this.pkgKey() === 'python') {
         let configured = false;
         try {
           const conf: string = fs.readTextSync(`${HOME_PATH}/.pip/pip.conf`);
@@ -2251,7 +2351,7 @@ export struct LangRuntimePage {
   }
 
   /** 行级取消（P0+P1）：本版本排队中的动作（install/activate/uninstall）先出队；
-   *  running 才走 RuntimeMgr.cancel（下载/解压/ensurepip 半路可停，断点保留重装续传；
+   *  running 才走 RuntimeMgr.cancel（下载/解压/ensurepip 半路可停；
    *  卸载不支持取消——rm 半路目录状态不可控，卸载本身秒~十几秒级） */
   private doCancel(v: DevVersionData): void {
     const kinds: string[] = ['install', 'activate', 'uninstall'];
@@ -2268,36 +2368,46 @@ export struct LangRuntimePage {
   private doSetActive(v: DevVersionData): void {
     // P1：busy 时入队（TaskQueue 接管）——前置守卫去掉
     RuntimeMgr.setActive(this.pkgKey(), v.ver, (ok: boolean, msg: string) => {
-      if (this.busyVer === v.ver) {   // 防误清接棒任务
-        this.busyVer = '';
-        this.busyPct = -1;
-        this.busyText = '';
-        this.busyAction = '';
-      }
-      DevToast.show(msg);
+      // 排队中被取消：不弹回执；忙碌显示只在同版本没有别的动作在跑 / 在排队时复位（同 doInstall）
+      if (RuntimeMgr.dropped(msg)) { this.clearBusyIfIdle(v); this.refresh(); return; }
+      this.clearBusyIfIdle(v);   // 只清自己的忙碌显示（防误清接棒任务；同版本另有动作在跑 / 在排队时不清）
+      this.toastReceipt(msg);
       this.refresh();
     });
   }
 
   private askUninstall(v: DevVersionData): void {
+    // 卸后活跃版本与执行器同一套规则（auto_activate=highest_remaining）：卸完一律指向其余版本里
+    // 最高的一个。只有它恰好是当前活跃版本时活跃版本才不变——卸掉的是活跃版本、当前活跃版本
+    // 不是剩余里最高的、或当前没有活跃版本时都会切换
+    const others: DevVersionData[] = this.liveInstalled.filter((x: DevVersionData): boolean => x.ver !== v.ver)
+      .sort((a: DevVersionData, b: DevVersionData): number => RuntimeMgr.verCmp(b.ver, a.ver));
+    const activeAfter: string = others.length > 0 ? others[0].ver : '';
+    let activeNow: string = '';
+    for (let i = 0; i < this.liveInstalled.length; i++) {
+      if (this.liveInstalled[i].active) { activeNow = this.liveInstalled[i].ver; }
+    }
+    const tip: string = others.length === 0 ? '此为唯一版本，卸载后将清理 PATH。' : (v.active ?
+      `此为活跃版本，卸载后自动切换到 ${activeAfter}。` : (activeAfter === activeNow ?
+      `将删除该版本运行时文件，卸载后活跃版本仍为 ${activeAfter}。` :
+      `将删除该版本运行时文件，卸载后活跃版本将变为 ${activeAfter}。`));
     // P1：busy 时入队（TaskQueue 接管）——前置守卫去掉
     DevConfirm.danger(
       `卸载 ${this.cfg.title} ${v.ver}`,
-      v.active ? (this.liveInstalled.filter((x: DevVersionData): boolean => x.ver !== v.ver).length > 0 ? `此为活跃版本，卸载后自动切换到 ${this.liveInstalled.filter((x: DevVersionData): boolean => x.ver !== v.ver)[0].ver}。` : '此为唯一版本，卸载后将清理 PATH。') : '将删除该版本运行时文件。',
+      tip,
       () => {
         RuntimeMgr.uninstall(this.pkgKey(), v.ver, this.repoVersions, (pct: number, text: string) => {
+          // 自锚只在轮到本任务跑时做（理由同 doInstall 的进度回调）
+          if (RuntimeMgr.busyTask !== `${this.pkgKey()}|${v.ver}`) { return; }
           this.busyVer = v.ver;   // 自锚
           this.busyAction = 'uninstall';   // 行按钮真红'卸载中…'
           this.busyPct = pct;
           this.busyText = text;
         }, (ok: boolean, msg: string) => {
-          if (this.busyVer === v.ver) {   // 防误清接棒任务
-            this.busyVer = '';
-            this.busyPct = -1;
-            this.busyText = '';
-            this.busyAction = '';
-          }
-          DevToast.show(msg);
+          // 排队中被取消：不弹回执；忙碌显示只在同版本没有别的动作在跑 / 在排队时复位（同 doInstall）
+          if (RuntimeMgr.dropped(msg)) { this.clearBusyIfIdle(v); this.refresh(); return; }
+          this.clearBusyIfIdle(v);   // 只清自己的忙碌显示（同 doInstall）
+          this.toastReceipt(msg);
           this.refresh();
         });
       },
@@ -2541,25 +2651,36 @@ const MCP_TOOL_LIST: string[][] = [
   ['get_system_info', '系统信息'],
 ];
 
+/** MCP 接入地址（界面展示、复制、下面的配置示例都从这里取） */
+const MCP_ENDPOINT: string = `http://127.0.0.1:${ServicePorts.MCP}/mcp`;
+
+/** 一键复制用的应用配置 JSON */
+const MCP_CONFIG_TEXT: string = '{\n  "mcpServers": {\n    "DevBox MCP": {\n      "url": "' + MCP_ENDPOINT + '",\n      "headers": {}\n    }\n  }\n}';
+
+/** MCP 没有启动起来的提示。弹窗打开时由 MCP 配置弹窗提示，没有打开时（例如应用启动时端口已经被占用）
+ *  由主页面提示，两处用同一句 */
+export function mcpStartFailText(): string {
+  return `MCP 服务启动失败：端口 ${ServicePorts.MCP} 可能被占用，请关闭占用该端口的程序后重试`;
+}
+
 /** 应用配置 JSON 块（逐行渲染） */
 const MCP_JSON_BLOCK: string[] = [
   '{',
   '  "mcpServers": {',
   '    "DevBox MCP": {',
-  '      "url": "http://127.0.0.1:18765/mcp",',
+  `      "url": "${MCP_ENDPOINT}",`,
   '      "headers": {}',
   '    }',
   '  }',
   '}',
 ];
 
-const MCP_ENDPOINT: string = 'http://127.0.0.1:18765/mcp';
-const MCP_CONFIG_TEXT: string = '{\n  "mcpServers": {\n    "DevBox MCP": {\n      "url": "http://127.0.0.1:18765/mcp",\n      "headers": {}\n    }\n  }\n}';
-
 @Component
 export struct McpConfigContent {
   @StorageProp('themeMode') themeReact: string = 'dark';
   @StorageProp('mcp_enabled') @Watch('onMcpEnabledChange') mcpEnabled: boolean = true;
+  /** MCP 启动失败的信号（值变化 = 失败了一次）：开启之后主进程向托盘进程确认过启动结果 */
+  @StorageProp('mcp_start_error') @Watch('onMcpStartError') mcpStartError: number = 0;
   @State tab: number = 0;
   @State copied: boolean = false;
 
@@ -2567,6 +2688,11 @@ export struct McpConfigContent {
   @Prop titleFontSize: number = 18;
   /** 关闭按钮回调：弹窗注入 controller.close()；窗口宿主可注入 destroyWindow 等 */
   onClose: () => void = () => {};
+
+  /** MCP 没有启动起来（端口被占用等）：开关已由 TrayService 拨回关闭，这里说明原因 */
+  private onMcpStartError(): void {
+    DevToast.fail(mcpStartFailText());
+  }
 
   /** MCP Server 在 TrayAbility 进程：管理通道跨进程发送启停命令（并持久化） */
   private onMcpEnabledChange(): void {

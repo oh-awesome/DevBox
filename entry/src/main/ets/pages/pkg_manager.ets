@@ -19,6 +19,7 @@ import { PkgItem, PkgDetail, PkgLoadState, PkgRequire, PkgCommand, PkgTestPhase,
 import { PkgRepository } from '../service/PkgRepository';
 import { DevCommandBlock } from '../common/brewcomponents';
 import { BrewEnv } from '../utils/BrewEnv';
+import { CppToolchain, CppToolInfo } from '../utils/CppToolchain';
 import { common, Want } from '@kit.AbilityKit';
 import { DevTheme } from '../common/DevTheme';
 import { DevTask } from '../utils/DevTask';
@@ -36,7 +37,7 @@ import Logger from '../utils/Logger';
 
 
 const TAG = 'PkgManager';
-/** conan 统一执行入口：python -m 模块形式（console-script 落在 /data/app/bin 不可执行——真机实证） */
+/** conan 统一执行入口：python -m 模块形式（console-script 落在 /data/app/bin 不可执行） */
 const CONAN_PY = '/storage/Users/currentUser/usr/local/bin/python3';
 const INSTALL_DST = '$HOME/usr/local';
 const PACKAGES_DIR = '$HOME/usr/local/packages';   // 按包隔离的部署根目录
@@ -113,7 +114,7 @@ function satisfiesVersion(version: string, constraint: string): boolean {
  */
 function parseLsOutput(raw: string): string[] {
   // ls -1 正常输出=每行恰好一个文件名。含空格/冒号/报错前缀的行是错误文本——
-  // 原实现按空格分词把 ls 报错当二进制名（建出 or/not/found/sh: 等垃圾 wrapper——真机实证）
+  // 按空格分词会把 ls 报错当二进制名（建出 or/not/found/sh: 等垃圾 wrapper）
   const result: string[] = [];
   for (const line of raw.split('\n')) {
     const t: string = line.trim();
@@ -169,6 +170,7 @@ export struct PkgManager {
   aboutToAppear() {
     this.repo.setContext(getContext(this));
     this.checkConan();
+    this.checkCompiler();
 
     // App 运行期间页面切换：内存缓存非空则直接复用 (进程级缓存)。
     // 冷启动或首次进入时 cachedPackages 为空 → 走完整加载流程。
@@ -181,6 +183,11 @@ export struct PkgManager {
       this.statusMsg = `已加载 ${this.totalPackages} 个软件包`;
       this.applyFilter();
       this.loadRegistry();
+      // 第一次进本页时修好的默认 profile 之后也可能失效（卸载、切换了命令行工具，或恢复了旧备份）。
+      // 每次进页面都做一次开销很小的复查，确实失效才重新检查并修复
+      if (this.repo.conanProfileStale()) {
+        this.repo.ensureConanReadyAsync().catch((_e: Object): void => {});
+      }
       return;
     }
 
@@ -265,9 +272,9 @@ export struct PkgManager {
   @State selectedPkgVer: string = '';   // 选中的版本（版本选择器可切换）
   @State pkgDetail: PkgDetail | null = null;
   @State detailLoading: boolean = false;
-  // 二进制兼容矩阵（conan list "ref:*" --format=json——用户调研补充的信息源）
+  // 二进制兼容矩阵（conan list "ref:*" --format=json）
   @State binaryMatrix: Record<string, string>[] = [];
-  // 选中项名字键缓存（万级过滤集 × 面板 ~15 处调用的性能护栏——实测同款坑）
+  // 选中项名字键缓存（万级过滤集 × 面板 ~15 处调用的性能护栏）
   private selMemoFor: string = '\u0000';
   private selMemoItem: PkgItem | null = null;
 
@@ -452,8 +459,8 @@ export struct PkgManager {
   }
 
   /**
-   * conan 缓存真值并入已装集（2026-11-13 用户实证：终端 conan list 查得到
-   * 的包 app 不显示已装——此前已装集仅来自部署 registry，终端装的/流程
+   * conan 缓存真值并入已装集（只看部署 registry 时，终端 conan list 查得到
+   * 的包 app 不显示已装——终端装的/流程
    * 中断的缓存包不入集。conan 语义"缓存有 = 已安装"。两条轨独立：部署
    * 集落定后并入缓存集（时序防覆盖）
    */
@@ -846,9 +853,9 @@ export struct PkgManager {
     this.doInstallAsync(pkg);
   }
 
-  /** 实际安装逻辑 (异步, 返回 Promise) — Phase 2: conan install + 隔离部署 */
+  /** 实际安装逻辑 (异步, 返回 Promise) — conan install + 隔离部署 */
   private async doInstallAsync(pkg: PkgItem): Promise<void> {
-    // 装包前哨兵（2026-11-13 真机实证：页面内存包缓存命中会整段跳过 conan
+    // 装包前哨兵（页面内存包缓存命中会整段跳过 conan
     // 环境检查，用户清掉 ~/.conan2 后回来装包 → conan install 直报
     // "default build profile doesn't exist"）——磁盘校验 profile 存在且含
     // os=OHOS，缺失/损坏才触发幂等重建（全在时约 2s；正常路径 O(1) 零开销）
@@ -1261,7 +1268,7 @@ export struct PkgManager {
           this.buildManagerTab()
         } else if (this.managerTab === 1) {
           // ── Tab 2: 软件仓库（组件目录 + 安装管理） ──
-          // PATH 提示（安装中不显示；已有标记块也不显示——审计反馈：
+          // PATH 提示（安装中不显示；已有标记块也不显示——
           // PATH 已配置的用户不需要再看到提示）
           if (this.installedPkgs.size > 0 && this.installStep === STEP_IDLE
             && !this.downloadRunning && !this.pathConfigured) {
@@ -1294,6 +1301,24 @@ export struct PkgManager {
             DevKVRow({ k: '安装方式', v: 'pip install conan', copyable: true, mono: true })
             DevKVRow({ k: '远程仓', v: 'ohpcd (conan.cnb.cool)', copyable: false, mono: true })
             DevKVRow({ k: 'Profile', v: 'ohos-aarch64（自动管理）', copyable: false, mono: false })
+            DevKVRow({ k: '编译器', v: this.compilerText, copyable: false, mono: false })
+
+            // 没有编译器时 C/C++ 包无法从源码构建：给一条去 C / C++ 页安装的入口
+            if (this.compilerMissing) {
+              Row({ space: 10 }) {
+                Text('C/C++ 包从源码构建需要编译器，安装命令行工具可获得 clang、CMake 和 Ninja')
+                  .fontSize(DevTheme.FS_CAPTION)
+                  .fontColor(DevTheme.TEXT_MUTED)
+                  .layoutWeight(1)
+                DevBtn({
+                  text: '前往安装',
+                  buttonSize: 'small',
+                  plain: true,
+                  onTap: () => { AppStorage.setOrCreate('nav_request', 'cpp'); },
+                })
+              }
+              .width('100%')
+            }
 
             if (this.conanBusy) {
               Row({ space: 8 }) {
@@ -1344,14 +1369,21 @@ export struct PkgManager {
   @State conanInstalled: boolean = false;
   @State conanChecking: boolean = true;
   @State conanBusy: boolean = false;
+  /** 已装快照的纪元：MCP（托盘进程）里卸载了 conan 之后，停在本页时状态卡片要自己更新 */
+  @StorageProp('runtime_epoch') @Watch('onEpoch') runtimeEpoch: number = 0;
 
+  /** 已装快照更新了：重新检测 Conan 本体（本页正在安装 / 卸载时不打断，收尾时自己会重查） */
+  private onEpoch(): void {
+    if (this.conanBusy) { return; }
+    this.checkConan();
+  }
 
   private checkConan(): void {
-    // 根治双坑（真机实证 sh: /data/app/bin/conan: Permission denied）：
+    // 双坑（sh: /data/app/bin/conan: Permission denied）：
     // ①pip 的 console-script 落在 /data/app/bin（python 构建期前缀）且不可执行——
     //   统一绕开坏脚本走 python -m conans.conan 模块入口；
-    // ②原 `conan --version | head -1` 管道吞退出码（126 也报 ok）→ 假"已安装"——
-    //   改 grep -q 作最末命令（管道退出码=判定信号）
+    // ②`conan --version | head -1` 这种管道取不到 conan 的退出码（126 也报 ok）→ 假"已安装"——
+    //   所以让 grep -q 作最末命令（管道退出码=判定信号）
     DevTask.shell(`${CONAN_PY} -m conans.conan --version 2>&1 | grep -q 'Conan version'`,
       (t: string, _e: boolean) => {},
       (ok: boolean, _d: string) => {
@@ -1360,11 +1392,23 @@ export struct PkgManager {
       });
   }
 
+  // ─── C/C++ 编译器（C/C++ 包从源码构建的前提；与 C / C++ 页同一探测） ───
+
+  @State compilerText: string = '';
+  @State compilerMissing: boolean = false;
+
+  private checkCompiler(): void {
+    CppToolchain.probeClang().then((cc: CppToolInfo) => {
+      this.compilerMissing = cc.path === '';
+      this.compilerText = cc.path === '' ? '未检测到' : `clang ${cc.version}`;
+    });
+  }
+
   private installConan(): void {
     if (this.conanBusy) { return; }
-    // Python 前置引导（2026-11-13）：CONAN_PY 是 conan 全链（pip 装/版本查/
+    // Python 前置引导：CONAN_PY 是 conan 全链（pip 装/版本查/
     // 运行）唯一执行体——python 未装时命令链全空转，且命令里的 | tail 管道
-    // 吞真实退出码 → 假"安装完成"秒回（真机实证）。点击安装时前置拦截：
+    // 吞真实退出码 → 假"安装完成"秒回。点击安装时前置拦截：
     // 弹窗说明依赖 + 引导跳 Python 页；用户装完 Python 自行切回本页再点安装
     try {
       if (!fs.accessSync(CONAN_PY)) {
@@ -1375,25 +1419,25 @@ export struct PkgManager {
         return;
       }
     } catch (_) {
-      // 探测异常不阻断（走原流程让真实失败浮出）
+      // 探测异常不阻断（照常安装，真实的失败会自己暴露）
     }
     this.conanBusy = true;
-    // 单一社区源直装（2026-11-13 平台事实，用户真机实证）：社区源
+    // 单一社区源直装：社区源
     // pypi.cnb.cool 已配套加速源——只指定这一个源即可完整解析安装 conan
-    // 及全部依赖（requests/PyYAML 等）。此前两步法（社区源下 wheel +
-    // pypi.org 解析依赖）在 files.pythonhosted.org 读超时挂死（hilog 实证：
-    // PyYAML/MarkupSafe 拿到 sdist 现场构建 + 国际源读超时）。
-    // ⚠ distro 必须附带（真机再实证 2026-11-13 晚）：社区 conan wheel 未
+    // 及全部依赖（requests/PyYAML 等）。两步法（社区源下 wheel +
+    // pypi.org 解析依赖）会在 files.pythonhosted.org 读超时挂死——
+    // PyYAML/MarkupSafe 拿到 sdist 现场构建 + 国际源读超时。
+    // ⚠ distro 必须附带：社区 conan wheel 未
     // 声明它，但 conan 运行时 load_global_conf 硬 import（conan_api.py:152）
     // ——DevBox 自装 python 没有它（HNP python 预装所以终端"看似"不需要）
     // → conan --version 直接 ModuleNotFoundError。纯 python 小包，社区源有。
-    // ⚠ chardet 附带（2026-11-13 晚实证）：社区 charset_normalizer-ohos 轮
+    // ⚠ chardet 附带：社区 charset_normalizer-ohos 轮
     // 的 C 扩展 DT_NEEDED libpython3.12.so.1.0——静态 libpython 的发行版
     // （制品仓 python）加载必败 → import charset_normalizer ImportError →
     // requests 每次打 RequestsDependencyWarning。chardet 纯 python，requests
-    // 探测同样接受 → 告警消失 + 自动编码探测能力恢复。平台修轮后冗余无害。
-    // PIP_CONFIG_FILE=/dev/null：隔离 pip.conf 的 extra-index-url（用户终端
-    // 实证：aliyun extra 会让同号官方包抢跑——conan 本体/charset_normalizer
+    // 探测同样接受 → 告警消失 + 自动编码探测能力恢复。平台侧补上声明后这段附带是冗余的，无害。
+    // PIP_CONFIG_FILE=/dev/null：隔离 pip.conf 的 extra-index-url（aliyun extra
+    // 会让同号官方包抢跑——conan 本体/charset_normalizer
     // 都被换成官方版）
     const pipBin = `${CONAN_PY} -m pip`;
     const OHPCD_IDX = 'https://pypi.cnb.cool/OpenHarmonyPCDeveloper/pypi/-/packages/simple';

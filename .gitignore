@@ -45,3 +45,6 @@ __pycache__/
 /test/ui_automation/*.png
 /test/ui_automation/*.json
 cleanup-decision.md
+# 本地过程文件：真机用例的运行产物、截图打包
+/test/ui_automation/out_*/
+/docs/images.zip

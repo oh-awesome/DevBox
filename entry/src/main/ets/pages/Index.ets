@@ -8,6 +8,7 @@ import dataPreferences from '@ohos.data.preferences';
 import common from '@ohos.app.ability.common';
 import { DevDownload } from '../utils/DevDownload';
 import { EnvStore } from '../utils/EnvStore';
+import { DevTask } from '../utils/DevTask';
 import { TaskQueue, QueueTask } from '../utils/TaskQueue';
 import { PyCatalogService } from '../utils/PyCatalogService';
 import { NpmCatalogService } from '../utils/NpmCatalogService';
@@ -18,6 +19,7 @@ import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
 import { PkgManager } from './pkg_manager';
+import { CppManager } from './cpp_manager';
 import { AboutPage } from './about';
 import { EnvManager } from './env_manager';
 import { Harmonybrew } from './harmonybrew';
@@ -34,8 +36,10 @@ import { RubyManager } from './ruby_manager';
 import { BunManager } from './bun_manager';
 import { CommonToolsPage } from './common_tools';
 import { DevTheme, ThemeMode } from '../common/DevTheme';
-import { DevConfirm, DevSideNav, DevThemeSwitch, DevTipsDialog, DevFeedbackDialog, DevToast, DevBtn } from '../common/component';
-import { execSync as nativeExecSync } from 'libdevbox_native.so';
+import { DevConfirm, DevSideNav, DevThemeSwitch, DevTipsDialog, DevFeedbackDialog, DevToast, DevBtn, mcpStartFailText } from '../common/component';
+import { DevEnvPaths } from '../utils/DevEnvPaths';
+import { DevEnvRegistry } from '../utils/DevEnvRegistry';
+import { CppToolchain } from '../utils/CppToolchain';
 import { McpConfigDialog } from '../common/component';
 /**
  * DevBox 主页面（应用壳）
@@ -77,7 +81,15 @@ import { McpConfigDialog } from '../common/component';
 
 const FEEDBACK_API = 'https://sd8f60kr13dl1693i3lcg.apigateway-cn-beijing.volceapi.com/';
 
-enum NavPage { OVERVIEW, PYTHON, JAVA, RUST, NODE, LUA, PERL, GO, PHP, RUBY, BUN, CONAN, TOOLS, HOMEBREW, ENV, ABOUT }
+/** 版本命令的输出取第一行括号前的部分；没有输出写「未检测到」 */
+function versionBrief(raw: string): string {
+  const first: string = raw.split('\n')[0].trim();
+  const cut: number = first.indexOf('(');
+  const brief: string = (cut > 0 ? first.substring(0, cut) : first).trim();
+  return brief === '' ? '未检测到' : brief;
+}
+
+enum NavPage { OVERVIEW, PYTHON, JAVA, RUST, NODE, LUA, PERL, GO, PHP, RUBY, BUN, CPP, CONAN, TOOLS, HOMEBREW, ENV, ABOUT }
 
 @Entry
 @Component
@@ -101,6 +113,9 @@ struct Index {
   @State appVersion: string = '';
   @StorageLink('themeMode') @Watch('onThemeChange') storageThemeMode: string = 'dark';
   @StorageProp('mcp_enabled') mcpEnabledStatus: boolean = true;
+  /** MCP 启动失败的信号（值变化 = 失败了一次）。失败也可能发生在应用启动的时候（开关原本开着，端口
+   *  已经被占用），这时 MCP 配置弹窗没有打开，由主页面提示原因 */
+  @StorageProp('mcp_start_error') @Watch('onMcpStartError') mcpStartErrorAt: number = 0;
   // 托盘菜单「MCP 服务」信号：打开主窗口 + 直达 MCP 配置弹窗
   @StorageProp('tray_open_mcp') @Watch('onTrayOpenMcp') trayOpenMcp: number = 0;
   private pref: dataPreferences.Preferences | null = null;
@@ -152,6 +167,11 @@ struct Index {
     maskColor: DevTheme.BG_OVERLAY,
   });
 
+  /** 主页面销毁（应用退出）时停掉对已装状态的盯梢 */
+  aboutToDisappear(): void {
+    EnvStore.stopForeignWatch();
+  }
+
   async aboutToAppear() {
     // 供全局弹窗（DevConfirm/ComponentContent）获取 UIContext；供 DevDownload 获取 context
     AppStorage.setOrCreate('ui_context', this.getUIContext());
@@ -161,6 +181,8 @@ struct Index {
     EnvStore.loadSeed(this.getUIContext().getHostContext() as common.UIAbilityContext);
     EnvStore.ensureRemote();
     EnvStore.ensureLocal(true);
+    // 盯梢托盘进程（MCP）对已装状态的修改：账本或版本链接变了就重扫，页面随之更新
+    EnvStore.startForeignWatch();
     // Python 适配目录（48K 包三态）+ npm 适配目录（48K 包两类）
     PyCatalogService.init(this.getUIContext().getHostContext() as common.UIAbilityContext);
     PyCatalogService.ensure();
@@ -282,6 +304,13 @@ struct Index {
     this.mcpDialogController.open();
   }
 
+  /** MCP 没有启动起来（端口被占用等）：开关已由 TrayService 拨回关闭，这里说明原因 */
+  private onMcpStartError(): void {
+    if (this.mcpStartErrorAt > 0) {
+      DevToast.fail(mcpStartFailText());
+    }
+  }
+
   // ─── 导航 ─────────────────────────────────────────────────
 
   private activeKey(): string {
@@ -318,6 +347,9 @@ struct Index {
     if (this.currentPage === NavPage.BUN) {
       return 'bun';
     }
+    if (this.currentPage === NavPage.CPP) {
+      return 'cpp';
+    }
     if (this.currentPage === NavPage.CONAN) {
       return 'conan';
     }
@@ -336,7 +368,26 @@ struct Index {
         return 'about';
   }
 
+  /** 页面切换的唯一入口。环境变量页有未保存修改时先确认——该页由 pageContent 的
+   *  if/else 链托管，切页即销毁，页面内的守卫（刷新/切换文件）拦不到侧栏导航 */
   private navigateByString(page: string): void {
+    if (this.currentPage === NavPage.ENV && page !== 'env' &&
+      AppStorage.get<boolean>('env_unsaved') === true) {
+      DevConfirm.choice('有未保存的修改', '离开环境变量页面会丢弃当前未保存的修改。',
+        [{ text: '继续编辑' }, { text: '放弃修改', danger: true }],
+        (idx: number) => {
+          if (idx === 1) {
+            // 页面销毁时 aboutToDisappear 也会清；这里先清，确保导航前镜像位已复位
+            AppStorage.setOrCreate('env_unsaved', false);
+            this.doNavigate(page);
+          }
+        });
+      return;
+    }
+    this.doNavigate(page);
+  }
+
+  private doNavigate(page: string): void {
     if (page === 'python') {
       this.currentPage = NavPage.PYTHON;
     } else if (page === 'java') {
@@ -357,6 +408,8 @@ struct Index {
       this.currentPage = NavPage.RUBY;
     } else if (page === 'bun') {
       this.currentPage = NavPage.BUN;
+    } else if (page === 'cpp') {
+      this.currentPage = NavPage.CPP;
     } else if (page === 'conan') {
       this.currentPage = NavPage.CONAN;
     } else if (page === 'tools') {
@@ -374,37 +427,100 @@ struct Index {
 
   // ─── 反馈提交（UI 在 component.ets，网络在这里） ───────────
 
-  private getEnvInfo(): string {
-    let info = '';
-    try {
-      info += '\n\n--- 环境信息 ---\n';
-      info += `DevBox 版本: ${this.appVersion}\n`;
-      const kernel: string = nativeExecSync('uname -r 2>/dev/null || echo unknown');
-      info += `内核: ${kernel.trim()}\n`;
-      const arch: string = nativeExecSync('uname -m 2>/dev/null || echo unknown');
-      info += `架构: ${arch.trim()}\n`;
-      const regContent: string = nativeExecSync('cat $HOME/usr/local/.devbox/registry.json 2>/dev/null || echo {}');
-      try {
-        const reg = JSON.parse(regContent) as Record<string, Object>;
-        const pkgs = reg['packages'] as Record<string, Object>;
-        if (pkgs && Object.keys(pkgs).length > 0) {
-          info += `已安装组件: ${Object.keys(pkgs).join(', ')}\n`;
-        }
-      } catch (_) {
-      }
-      const pyVer: string = nativeExecSync('$HOME/usr/local/bin/python3 --version 2>/dev/null || echo none');
-      if (pyVer.trim() !== 'none') {
-        info += `Python: ${pyVer.trim()}\n`;
-      }
-    } catch (_) {
+  /** 反馈附带的环境信息：一条 shell 命令采集（每项输出一行带标记的结果），提交之前异步取。
+   *  逐项同步调用的话有 7 次，其中一次要启动 Python 查 Conan 版本、一次要跑编译器做预处理检查，
+   *  界面线程在这期间没有响应。10 秒内没有采集完就带上已经取到的部分 */
+  private collectEnvInfo(onDone: (info: string) => void): void {
+    let cmd: string = '';
+    cmd += `echo "DBXENV|KERNEL|$(uname -r 2>/dev/null || echo unknown)"; `;
+    cmd += `echo "DBXENV|ARCH|$(uname -m 2>/dev/null || echo unknown)"; `;
+    cmd += `echo "DBXENV|PY|$($HOME/usr/local/bin/python3 --version 2>/dev/null || echo none)"; `;
+    // C/C++：编译器与 Conan（相关反馈排查用）
+    // 和 C / C++ 页同一判据：命令名按新开终端的 PATH 解析，并且实际做一次预处理检查
+    cmd += DevEnvPaths.managedEnvPrefix();
+    cmd += `echo "DBXENV|CLANG|$(clang --version 2>/dev/null | head -n 1)"; `;
+    cmd += `echo "DBXENV|CLANGUSE|$(${CppToolchain.usableTest('clang', 'clang++')})"; `;
+    cmd += `echo "DBXENV|CONAN|$($HOME/usr/local/bin/python3 -m conans.conan --version 2>/dev/null | head -n 1)"`;
+    let out: string = '';
+    let finished: boolean = false;
+    let timer: number = -1;
+    const finish = (timedOut: boolean): void => {
+      if (finished) { return; }
+      finished = true;
+      if (timer >= 0) { clearTimeout(timer); }
+      onDone(this.formatEnvInfo(out, timedOut));
+    };
+    DevTask.shell(cmd, (line: string, _e: boolean) => { out += line + '\n'; },
+      (_ok: boolean, _detail: string) => { finish(false); });
+    timer = setTimeout((): void => { finish(true); }, 10000);
+  }
+
+  /** 采集输出 → 反馈正文里的「环境信息」一段 */
+  private formatEnvInfo(out: string, timedOut: boolean): string {
+    let info: string = '\n\n--- 环境信息 ---\n';
+    info += `DevBox 版本: ${this.appVersion}\n`;
+    if (out === '') {
       info += '(环境信息采集失败)\n';
+      return info;
+    }
+    const kernel: string = Index.envField(out, 'KERNEL');
+    info += `内核: ${kernel === '' ? 'unknown' : kernel}\n`;
+    const arch: string = Index.envField(out, 'ARCH');
+    info += `架构: ${arch === '' ? 'unknown' : arch}\n`;
+    // 已安装的组件取自安装账本，不读 registry.json：那是旧格式的文件，
+    // 当前版本不写它
+    const names: string[] = [];
+    for (const r of DevEnvRegistry.all()) {
+      if (names.indexOf(r.name) < 0) { names.push(r.name); }
+    }
+    if (names.length > 0) {
+      info += `已安装组件: ${names.join(', ')}\n`;
+    }
+    const pyVer: string = Index.envField(out, 'PY');
+    if (pyVer !== '' && pyVer !== 'none') {
+      info += `Python: ${pyVer}\n`;
+    }
+    const clangVer: string = Index.envField(out, 'CLANG');
+    const clangUse: string = Index.envField(out, 'CLANGUSE');
+    const clangText: string = clangVer === '' ? '未检测到'
+      : (clangUse.indexOf('OK') >= 0 ? versionBrief(clangVer) : `${versionBrief(clangVer)}（不可用）`);
+    info += `C/C++ 编译器: ${clangText}\n`;
+    info += `Conan: ${versionBrief(Index.envField(out, 'CONAN'))}\n`;
+    if (timedOut) {
+      info += '(部分环境信息未采集到)\n';
     }
     return info;
   }
 
-  private submitFeedback(typeIdx: number, title: string, body: string): boolean {
+  /** 采集输出里某一项的值（见 collectEnvInfo 的标记行）；没有这一行返回空串 */
+  private static envField(out: string, key: string): string {
+    const mark: string = `DBXENV|${key}|`;
+    const lines: string[] = out.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const at: number = lines[i].indexOf(mark);
+      if (at >= 0) {
+        return lines[i].substring(at + mark.length).trim();
+      }
+    }
+    return '';
+  }
+
+  /** 提交反馈，结果经 done 回调带回弹窗：成功 =（true, '', issue 链接）；失败 =（false, 原因, ''）。
+   *  按接口约定（docs/反馈提交接口文档.md），HTTP 200 且返回体里 code 为 0 才算提交成功，失败时
+   *  返回体带 msg。只看 HTTP 状态码的话，业务上失败（code 非 0）也提示成功；发出请求就关窗的话，
+   *  失败后用户填的内容全丢了 */
+  private submitFeedback(typeIdx: number, title: string, body: string,
+    done: (ok: boolean, msg: string, url: string) => void): void {
     const typeLabel = ['Bug 反馈', '功能建议', '使用疑问'][typeIdx];
-    const fullBody = `## ${typeLabel}\n\n${body}${this.getEnvInfo()}`;
+    // 环境信息在提交之前异步采集（见 collectEnvInfo），采到以后再发请求
+    this.collectEnvInfo((envInfo: string) => {
+      this.postFeedback(title, `## ${typeLabel}\n\n${body}${envInfo}`, done);
+    });
+  }
+
+  /** 发出反馈请求 */
+  private postFeedback(title: string, fullBody: string,
+    done: (ok: boolean, msg: string, url: string) => void): void {
     const httpRequest = http.createHttp();
     httpRequest.request(FEEDBACK_API, {
       method: http.RequestMethod.POST,
@@ -414,33 +530,46 @@ struct Index {
       readTimeout: 15000,
     }).then((response) => {
       httpRequest.destroy();
-      if (response.responseCode === 200) {
-        // 解析返回的 issue_url（函数服务下发 GitCode issue 链接）
-        try {
-          const res = JSON.parse(response.result as string) as Record<string, Object>;
-          const url = res['issue_url'];
-          if (typeof url === 'string' && url !== '') {
-            this.lastIssueUrl = url;
-            this.issueLinkVisible = true;
-          }
-        } catch (_) {
-          // 解析失败不影响成功提示
-        }
-        DevToast.ok($r('app.string.Index_1'));
-      } else {
-        DevToast.fail(`提交失败（${response.responseCode})`);
+      const httpCode: number = response.responseCode;
+      if (httpCode !== 200) {
+        const reason: string = `提交失败（HTTP ${httpCode}）`;
+        DevToast.fail(reason);
+        done(false, `${reason}，已填的内容已保留，请稍后重试`, '');
+        return;
       }
-    }).catch(() => {
+      let res: Record<string, Object> | null = null;
+      try {
+        res = JSON.parse(response.result as string) as Record<string, Object>;
+      } catch (_) {
+        res = null;
+      }
+      const code: Object | undefined = res === null ? undefined : res['code'];
+      const msg: Object | undefined = res === null ? undefined : res['msg'];
+      const url: Object | undefined = res === null ? undefined : res['issue_url'];
+      if (typeof code === 'number' && code === 0 && typeof url === 'string' && url !== '') {
+        // 提交成功：记下 issue 链接（函数服务下发 GitCode issue 链接），下次打开弹窗仍可见
+        this.lastIssueUrl = url;
+        this.issueLinkVisible = true;
+        DevToast.ok($r('app.string.Index_1'));
+        done(true, '', url);
+        return;
+      }
+      const reason: string = typeof msg === 'string' && msg !== ''
+        ? `提交失败：${msg}` : '提交失败：服务没有接受这次反馈';
+      DevToast.fail(reason);
+      done(false, `${reason}，已填的内容已保留，请稍后重试`, '');
+    }).catch((e: BusinessError) => {
       httpRequest.destroy();
+      console.error(`[Feedback] request failed: ${e.code} ${e.message}`);
       DevToast.fail('网络错误，请稍后重试');
+      done(false, '网络错误，请稍后重试，已填的内容已保留', '');
     });
-    return true; // 异步提交，立即关窗
   }
 
   private onQueueChange(): void {
     this.queueBadge = TaskQueue.totalCount();   // 总数（进行中+排队）——与面板内容一致
-    // 快照进 @State：sheet 的 ForEach 源变化才重渲染（原来直调 snapshot() 无状态依赖，
-    // 打开后永不刷新——真机实证：面板移除/新增无反应，切页才变）
+    // 快照进 @State：sheet 的 ForEach 源变化才重渲染（直接调 snapshot() 不构成状态依赖，
+    // 打开后永不刷新——面板移除/新增无反应，切页才变）
     const snap: QueueTask[] = TaskQueue.snapshot();
     const seen: Set<string> = new Set<string>();
     const runIds: string[] = [];
@@ -463,7 +592,7 @@ struct Index {
 
       Scroll() {
         Column({ space: 8 }) {
-          // 右侧让位 14：滚动条贴右缘会压住行尾「移除」按钮（用户反馈重叠）
+          // 右侧让位 14：滚动条贴右缘会压住行尾「移除」按钮
           ForEach(this.queueRows, (t: QueueTask, idx: number) => {
             Row({ space: 10 }) {
               Column({ space: 2 }) {
@@ -501,9 +630,9 @@ struct Index {
         appVersion: this.appVersion,
         issueUrl: this.lastIssueUrl,
         issueLinkVisible: this.issueLinkVisible,
-        onSubmit: (typeIdx: number, title: string, body: string) => {
-          this.issueLinkVisible = false;   // 重新提交时先隐藏旧链接
-          return this.submitFeedback(typeIdx, title, body);
+        onSubmit: (typeIdx: number, title: string, body: string,
+          done: (ok: boolean, msg: string, url: string) => void) => {
+          this.submitFeedback(typeIdx, title, body, done);
         },
       }),
       alignment: DialogAlignment.Center,
@@ -544,6 +673,8 @@ struct Index {
       RubyManager()
     } else if (this.currentPage === NavPage.BUN) {
       BunManager()
+    } else if (this.currentPage === NavPage.CPP) {
+      CppManager()
     } else if (this.currentPage === NavPage.CONAN) {
       PkgManager()
     } else if (this.currentPage === NavPage.HOMEBREW) {
@@ -557,7 +688,7 @@ struct Index {
     }
   }
 
-  /** 顶栏右侧避让系统三键的内边距（getTitleButtonRect 实测值 + 安全间距） */
+  /** 顶栏右侧避让系统三键的内边距（getTitleButtonRect 运行时返回值 + 安全间距） */
   private avoidInset(): number {
     return this.btnAvoidRight + this.btnAvoidWidth + 2;
   }

@@ -1,8 +1,10 @@
 /**
  * DevDownload —— 下载专用通道（@ohos.request.agent 系统托管）
  *
- * 官方大文件下载方案：系统托管任务（退后台继续跑）、原生 Range 断点续传、
- * 真实进度回调（processed + sizes 字节级，不再解析 curl 终端输出）。
+ * 官方大文件下载方案：系统托管任务（退后台继续跑）、
+ * 真实进度回调（processed + sizes 字节级，不解析 curl 终端输出）。
+ * 下载任务取消或移除之后不会接着上次的文件继续下：
+ * 重新创建的任务从头下载。
  * saveas 仅支持应用沙箱路径——先下到 cacheDir，完成后再由安装流程 cp 到工具链卷。
  */
 import { request } from '@kit.BasicServicesKit';
@@ -18,8 +20,10 @@ export class DevDownload {
 
   /** 当前活跃下载的任务句柄（取消入口用：UI 取消→remove agent 任务→finish 链路走起来） */
   private static activeTid: string = '';
+  /** 活跃下载的保存路径：取消时用它删掉已下载的那一部分 */
+  private static activeSaveas: string = '';
   /** 活跃下载的看门狗 timer（取消时清除——不清则 45s 后 stallAbort 重试，
-   *  retry 的 attempt 闭包引用旧 DevEnvInstall 状态（op 已 null）→ null 断言崩溃——真机实证） */
+   *  retry 的 attempt 闭包引用旧 DevEnvInstall 状态（op 已 null）→ null 断言崩溃） */
   private static activeWatchdog: number = -1;
   /** 下载代际（每次 cancelCurrent/新 download 递增——旧代闭包检测到过时不再 retry，
    *  否则快速 取消→重装 时旧 retry 和新下载并行写同一文件 → 进度忽大忽小/文件损坏） */
@@ -34,6 +38,20 @@ export class DevDownload {
     if (DevDownload.activeWatchdog >= 0) {
       clearInterval(DevDownload.activeWatchdog);
       DevDownload.activeWatchdog = -1;
+    }
+    // 移除任务不会删掉已下载的文件。重新安装不接着它下载（新任务从头下，留着它只会让
+    // 下一次创建任务时报"文件已存在"），所以取消时删掉
+    const saveas: string = DevDownload.activeSaveas;
+    const gen: number = DevDownload.generation;
+    DevDownload.activeSaveas = '';
+    if (saveas !== '') {
+      // 移除是异步的，稍等再删；期间如果又发起了新的下载（代际变了），这个位置上就是新任务的文件，不删
+      setTimeout((): void => {
+        if (DevDownload.generation === gen) {
+          try { fs.unlinkSync(saveas); } catch (_) {
+          }
+        }
+      }, 1000);
     }
     if (DevDownload.activeTid !== '') {
       const tid = DevDownload.activeTid;
@@ -58,13 +76,15 @@ export class DevDownload {
   }
 
   /**
-   * 系统托管下载（断点续传 + 停滞看门狗 + 自动重试）。
+   * 系统托管下载（停滞看门狗 + 自动重新下载）。
    * onProgress(processed, total)：真实字节；onDone(ok, path)：完成（文件在 cacheDir 下）。
    *
-   * 实证问题：request.agent 对部分 CDN 大文件会在数 MB 处静默挂起——
+   * request.agent 对部分 CDN 大文件会在数 MB 处静默挂起——
    * 无 failed 回调、无超时、任务永不结束（busyTask 卡死只能重启应用）。
-   * 看门狗：进度停滞 N 秒 → remove 任务 → 自动重试（同 saveas 断点续传），
-   * 连续 M 次停滞才报失败。所有路径保证 onDone 恰好一次。
+   * 看门狗：进度停滞 N 秒 → 移除任务 → 自动重试。重试是重新下载：进度从小的字节数重新
+   * 报上来，所以只要进度有变化就算有进展；
+   * 否则重试的下载还没超过停滞时的字节数，就又会被当成停滞。连续 M 次停滞才报失败。
+   * 所有路径保证 onDone 恰好一次。
    */
   static download(url: string, fileName: string,
     onProgress: (processed: number, total: number, etaSec: number) => void,
@@ -88,12 +108,13 @@ export class DevDownload {
       return;
     }
     const saveas = `${ctx.cacheDir}/${fileName}`;
+    DevDownload.activeSaveas = saveas;
     const config: request.agent.Config = {
       action: request.agent.Action.DOWNLOAD,
       url: url,
       saveas: saveas,
       gauge: true,        // 周期性进度通知（否则仅状态变化通知）
-      overwrite: false,   // 断点续传：停滞重试时从上次字节继续
+      overwrite: false,   // 缓存里已有同名文件时创建任务会报错（下方 catch 清掉后再试）
     };
     let finished = false;
     const myGen: number = DevDownload.generation;   // 闭包捕获当代——retry 前比对
@@ -112,6 +133,7 @@ export class DevDownload {
       if (finished) { return; }
       finished = true;
       DevDownload.activeTid = '';
+      DevDownload.activeSaveas = '';
       DevDownload.activeWatchdog = -1;
       cleanupWatchdog();
       onDone(ok, msg);
@@ -119,8 +141,8 @@ export class DevDownload {
     const stallAbort = (): void => {
       // 先停自己的看门狗：interval 不清则每 5s 再触发 stallAbort → 每次都再生一个重试
       // attempt（各自又带新看门狗）→ agent 指数堆积——并行写同一 saveas → 进度横跳、
-      // 文件损坏、某 attempt 触发 finish 清了 op/队列而其余 agent 成孤儿继续下载（真机实证：
-      // 2GB 包停滞重试风暴 + 34ms 内 3 个进度值交错 + 取消后 UI 无任务但 Requestkit 仍在跑）
+      // 文件损坏、某 attempt 触发 finish 清了 op/队列而其余 agent 成孤儿继续下载
+      // （2GB 包停滞重试风暴 + 34ms 内 3 个进度值交错 + 取消后 UI 无任务但 Requestkit 仍在跑）
       cleanupWatchdog();
       if (task !== null) {
         try { request.agent.remove(task.tid); } catch (_) {
@@ -140,7 +162,7 @@ export class DevDownload {
     let task: request.agent.Task | null = null;
 
     // request.agent.create 在 saveas 已存在且 overwrite:false 时**同步抛** 13400001
-    // （取消后残留断点文件等场景）→ 未 catch = JS crash = 闪退（faultlog 栈实证本行）。
+    // （取消后残留断点文件等场景）→ 未 catch = JS crash = 闪退。
     // .catch 只捕 promise 链异常，同步异常必须 try-catch
     try {
       request.agent.create(ctx, config).then((t: request.agent.Task) => {
@@ -171,13 +193,16 @@ export class DevDownload {
           total = pg.sizes[0];
         }
         // ETA：3s 滑动窗口速率 → 剩余秒（eta 透传给调用方文案用）
-        if (pg.processed > processed) {
+        // 有变化就算有进展：重试是重新下载，进度会从比上次小的字节数重新报上来
+        if (pg.processed !== processed) {
           const sample: SpeedSample = { at: Date.now(), bytes: pg.processed };
           speedWindow.push(sample);
           while (speedWindow.length > 2 && Date.now() - speedWindow[0].at > 3000) {
             speedWindow.shift();
           }
-          processed = pg.processed;
+          if (pg.processed > processed) {
+            processed = pg.processed;   // 已下载量只增不减（失败回执里报的是到过的最大值）
+          }
           lastTick = Date.now();
         }
         let etaSec: number = -1;
@@ -185,7 +210,7 @@ export class DevDownload {
           const span: number = speedWindow[speedWindow.length - 1].at - speedWindow[0].at;
           const bytes: number = speedWindow[speedWindow.length - 1].bytes - speedWindow[0].bytes;
           if (span > 300 && bytes > 0) {
-            etaSec = Math.round((total - processed) / (bytes / (span / 1000)));
+            etaSec = Math.round((total - pg.processed) / (bytes / (span / 1000)));
           }
         }
         onProgress(pg.processed, total, etaSec);

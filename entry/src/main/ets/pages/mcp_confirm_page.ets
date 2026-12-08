@@ -13,7 +13,7 @@ import { common } from '@kit.AbilityKit';
 import { KeyCode } from '@ohos.multimodalInput.keyCode';
 import { DevTheme } from '../common/DevTheme';
 import { DevBtn, DevToast } from '../common/component';
-import { AdminClient } from '../utils/AdminServer';
+import { AdminClient, AdminReply } from '../utils/AdminServer';
 
 interface ConfirmReq {
   op: string;
@@ -39,12 +39,20 @@ struct McpConfirmPage {
   @State done: string = '';
   @State sending: boolean = false;
   @State segs: ConfirmSeg[] = [];
+  // 决定回传后"停留一拍再关窗"的定时器：新请求上屏时要撤掉（见 onReqChange）
+  private closeTimer: number = -1;
 
   aboutToAppear(): void {
     this.parse();
   }
 
   private onReqChange(): void {
+    // 上一个操作的决定回传后留一拍才关窗：此时新请求已经上屏，那一记关窗不能再执行——
+    // 否则窗口被关，ConfirmAbility.onDestroy 把这条还没人处理过的请求兜底作废
+    if (this.closeTimer >= 0) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = -1;
+    }
     this.done = '';
     this.sending = false;
     this.parse();
@@ -85,35 +93,84 @@ struct McpConfirmPage {
   private send(kind: 'approve' | 'reject'): void {
     if (this.op === '' || this.sending) { return; }
     this.sending = true;
+    // 这次决定针对的操作：回传期间窗口内容可能已被新到的请求替换（singleton 复用窗口）
+    const decidedOp: string = this.op;
     // 已决标记（ConfirmAbility.onDestroy 据此判断是否需要兜底 reject）——
-    // 注意失败分支要回滚标记，否则"未决销毁兜底"被跳过、请求悬挂 30 分钟（审计 6-2）
+    // 注意失败分支要回滚标记，否则"未决销毁兜底"被跳过、请求悬挂 30 分钟
     AppStorage.setOrCreate('mcp_confirm_decided', true);
-    AdminClient.postText(`confirm.${kind}:${this.op}`).then((resp: string) => {
+    AdminClient.postDetail(`confirm.${kind}:${decidedOp}`).then((rep: AdminReply) => {
       let msg: string = kind === 'approve' ? '已确认，操作执行中' : '已取消该操作';
-      if (resp !== '') {
+      // 送达情况分三种。托盘是先执行完命令、再回响应（AdminServer.handleClient），
+      // 所以"没收到响应"不等于"没执行"：
+      //  · delivered：托盘受理了这条命令（响应里 ok 不是 false）
+      //  · uncertain：请求可能已经送达，只是没收到完整响应（读超时等）。同意时——操作可能已经执行；
+      //    取消时相反——没送达的是取消本身，操作不会被自动执行（下面会补发一次取消）
+      //  · 其余：请求没有送达（连不上托盘，或被托盘拒绝——命令处理没有执行），操作未执行
+      let delivered: boolean = rep.failure === '';
+      const uncertain: boolean = rep.failure === 'read' || rep.failure === 'status';
+      let refused: string = '';
+      if (delivered) {
         try {
-          const r: Record<string, Object> = JSON.parse(resp) as Record<string, Object>;
-          if (r['result'] !== undefined && `${r['result']}`.length > 0) {
+          const r: Record<string, Object> = JSON.parse(rep.text) as Record<string, Object>;
+          if (r['ok'] === false) {
+            delivered = false;
+            refused = r['error'] === undefined ? '' : `${r['error']}`;
+          } else if (r['result'] !== undefined && `${r['result']}`.length > 0) {
             msg = `${r['result']}`.slice(0, 80);
           }
         } catch (_) {
         }
-      } else {
-        // 回传失败：请求仍在托盘侧等待——恢复未决标记，让 onDestroy 兜底 reject 生效
-        AppStorage.setOrCreate('mcp_confirm_decided', false);
-        msg = '回传失败（托盘进程不可达）';
       }
-      DevToast.show(msg);
-      // 反馈停留一拍再关窗（失败场景窗口销毁时兜底 reject 会补发作废）
-      setTimeout(() => { this.close(); }, 600);
+      if (!delivered) {
+        msg = uncertain ? (kind === 'reject' ? '回传超时，取消可能没有送达，已补发一次取消；这项操作不会自动执行'
+          : '回传超时，操作可能已执行，请核对结果')
+          : refused.length > 0 ? `回传被拒（${refused}），操作未执行` : '回传失败（托盘进程不可达），操作未执行';
+      }
+      try {
+        DevToast.show(msg);
+      } catch (_) {
+        // 提示组件出错不能打断后面的收尾：回传失败时要补发作废，否则请求悬挂到过期
+      }
+      if (!delivered) {
+        // 回传失败：不等窗口销毁，直接为这条操作补发作废——之后窗口内容可能被新到的请求替换（单实例复用窗口），
+        // 窗口销毁时的兜底就轮不到它。操作其实已经执行过的时候（回传超时），
+        // 这次作废在托盘侧只会得到"不存在或已过期"，没有副作用
+        AdminClient.postText(`confirm.reject:${decidedOp}`).then((_r: string) => {});
+      }
+      // 回传期间又来了新的确认请求：屏幕上已是另一条——已决标记与关窗都是它的事，这里一概不动：
+      // 它的标记由 bridge 重置过，这里若回滚，窗口销毁时会把用户已经决定的它兜底作废
+      if (this.op !== decidedOp) { return; }
+      if (!delivered) {
+        // 回传失败且这条还在屏上：恢复未决标记，窗口销毁时的兜底会再作废一次
+        // （托盘侧对已离开等待队列的操作只回"不存在或已过期"，重复作废无害）
+        AppStorage.setOrCreate('mcp_confirm_decided', false);
+      }
+      // 反馈停留一拍再关窗（失败场景窗口销毁时兜底 reject 会补发作废）。
+      // 先撤已有的定时器：同一条操作有两次回传在途时（回传完成前它的通知又被点开），两次都会走到这里，
+      // 后一次覆盖句柄之后前一个定时器就撤不掉，到点会把窗口关掉
+      if (this.closeTimer >= 0) { clearTimeout(this.closeTimer); }
+      this.closeTimer = setTimeout(() => {
+        this.closeTimer = -1;
+        this.close();
+      }, 600);
     });
   }
 
   private close(): void {
     try {
       const ctx = getContext(this) as common.UIAbilityContext;
-      ctx.terminateSelf();
+      // 关窗已发起：此后才到的新请求没人处理过，ConfirmAbility.onDestroy 据此不做兜底作废
+      // （它的通知还在，用户再点一次即可）
+      AppStorage.setOrCreate('mcp_confirm_closing', true);
+      ctx.terminateSelf().catch(() => {
+        // 窗口没关掉：除了撤"关窗中"标记，还要撤掉这期间到的请求的免作废标记——窗口还在，
+        // 那条请求此刻就在屏上，和别的请求一样等用户处理；用户直接关窗时要照常兜底作废
+        AppStorage.setOrCreate('mcp_confirm_closing', false);
+        AppStorage.setOrCreate('mcp_confirm_late', '');
+      });
     } catch (_) {
+      AppStorage.setOrCreate('mcp_confirm_closing', false);
+      AppStorage.setOrCreate('mcp_confirm_late', '');
     }
   }
 

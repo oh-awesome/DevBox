@@ -1,7 +1,7 @@
 """
 case_lang_queue.py —— 语言运行时页队列 E2E（LangRuntimePage 队列化回归：9 语言页共用件）
 
-关键经验：DevVersionRow busy 态行变高 → 下方行整体下移（实测 +36px），
+关键经验：DevVersionRow busy 态行变高 → 下方行整体下移（+36px），
 点击必须每次 fresh_dump 取新坐标（DevPkgRow 固定 48vp 行高无此问题）。
 
 覆盖：
@@ -16,8 +16,10 @@ case_lang_queue.py —— 语言运行时页队列 E2E（LangRuntimePage 队列�
 
 import sys, os, time, json, re, datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core.device import Device, _sh
 from core import dump, vision
+from case_brew_priority import dismiss_overlays
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TPL = f'{ROOT}/templates'
@@ -78,21 +80,50 @@ def main(workdir: str, page: str = 'Java'):
         return dump.fresh_dump(workdir, tag)
 
     dev.restart_app(wait=9.0, test_mode=True)
-    time.sleep(1)
+    dismiss_overlays(dev, workdir, 'lq')
     meta = json.load(open(f'{TPL}/meta.json', encoding='utf-8'))
     rel = meta['items'].get(page)
     if rel is None:
         record('NAV', False, f'meta 无 {page} 页'); return report(results)
-    shot = dev.screenshot('lq_base')
-    hit = vision.match(shot, f'{TPL}/sidebar_{page}.png',
-                       region=(rel[0]-80, rel[1]-80, rel[2]+80, rel[3]+80), stride=1)
-    if not hit:
-        record('NAV', False, '侧边栏未命中'); return report(results)
-    dev.click((hit[0]+hit[2])//2, (hit[1]+hit[3])//2)
-    time.sleep(2.5)
+    region = (rel[0]-80, rel[1]-80, rel[2]+80, rel[3]+80)
+
+    def on_page(root: dict) -> bool:
+        """内容区左上角是本页标题（x>500、y<400 的文本等于页名）。
+        总览页的卡片里也有页名文字，但位置在 y>800——只按文字判会把总览误认成已进入语言页
+        （冷启后第一下侧栏点击被吞时页面停在总览）"""
+        for a in dump.texts(root):
+            if a.get('text', '').strip() != page:
+                continue
+            b = [int(v) for v in re.findall(r'-?\d+', a.get('bounds', ''))]
+            if len(b) == 4 and b[0] > 500 and b[1] < 400:
+                return True
+        return False
+
+    # 侧栏导航：点击 → dump 校验已进入语言页 → 没进重试（冷启后首击被吞是常态）
+    root = {}
+    attempts = 0
+    for attempts in range(1, 5):
+        shot = dev.screenshot('lq_base' if attempts == 1 else f'lq_base{attempts}')
+        hit = vision.match(shot, f'{TPL}/sidebar_{page}.png', region=region, stride=1)
+        if not hit:
+            record('NAV', False, f'侧栏「{page}」未命中（第 {attempts} 次）'); return report(results)
+        dev.click((hit[0]+hit[2])//2, (hit[1]+hit[3])//2, settle=2.5)
+        root = fresh(f'lq_p{attempts - 1}')
+        if on_page(root):
+            break
+    if not on_page(root):
+        record('NAV', False, f'点了 {attempts} 次侧栏「{page}」页面仍未切换（内容区顶部没有「{page}」标题）')
+        return report(results)
 
     root = fresh('lq_p0')
     installs = buttons(root, '安装')
+    # 版本列表来自发现服务 / 本地缓存，应用刚重启时可能晚几秒才出来：等到列表出来再数（最多约 30 秒）
+    for _ in range(10):
+        if len(installs) >= 3:
+            break
+        time.sleep(3)
+        root = fresh('lq_p0')
+        installs = buttons(root, '安装')
     if len(installs) < 3:
         record('A0', False, f'可安装版本不足（{len(installs)}），需≥3'); return report(results)
 
@@ -117,7 +148,7 @@ def main(workdir: str, page: str = 'Java'):
            f'A={verA} B={verB}；排队文案: {qtxt[:1]}；queued 日志 {len(qlogs)} 条（hilog 通道不稳仅供参考）')
 
     # A2：去重——裸双击 C（<100ms 间隔，须绕过 Device.click 的 1.2s settle；
-    # 否则第二击时行已翻转为取消按钮，点到的是取消出队而非去重拒绝——实测教训）
+    # 否则第二击时行已翻转为取消按钮，点到的是取消出队而非去重拒绝）
     root = fresh('lq_p3')
     inst3 = buttons(root, '安装')
     ok2, note2 = False, '无第三个可安装行'
@@ -125,7 +156,7 @@ def main(workdir: str, page: str = 'Java'):
         C = inst3[0]
         verC = version_at(root, C['cy'])
         cx, cy = (C['bbox'][0]+C['bbox'][2])//2, C['cy']
-        # 单条 hdc shell 链两击（进程spawn间隔~200ms+会错过翻转窗口——实测教训）
+        # 单条 hdc shell 链两击（进程spawn间隔~200ms+会错过翻转窗口）
         # 行按钮即时翻转（AppStorage→@Watch 同帧）意味着第二击要么被 TaskQueue 去重拒绝
         # （C 留队，行=取消）要么点到取消出队（C 净空，行=安装）——两条路都无重复残留，
         # 断言的是用户保障：快速连点绝不产生重复/卡死任务，行态恒一致

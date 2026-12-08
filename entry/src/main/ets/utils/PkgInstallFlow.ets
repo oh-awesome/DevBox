@@ -1,5 +1,5 @@
 /**
- * PkgInstallFlow —— 语言包安装流引擎（pip/npm 收敛，审查②）
+ * PkgInstallFlow —— 语言包安装流引擎（pip/npm 收敛）
  *
  * 背景：python_manager 与 node_manager 的包安装编排曾是 ~200 行复制粘贴双胞胎
  * （两页仅命令模板/净化正则/阶段文案表/队列组不同，且已互相漂移过两次）。
@@ -80,7 +80,7 @@ export class PkgInstallFlow {
   }
 
   /** 队列变化（epoch）→ 更新所有排队行的位次文案（入队时只写一次，
-   *  前面任务完成/出队后位次变化——真机实证「排队位次不变」问题） */
+   *  前面任务完成/出队后位次变化——否则出现「排队位次不变」问题） */
   onQueueEpoch(): void {
     const snap = TaskQueue.snapshot().filter((t) => t.group === this.cfg.queueGroup);
     let pos: number = 0;
@@ -101,18 +101,22 @@ export class PkgInstallFlow {
     }
   }
 
-  /** 取消包安装：双路——排队中先出队（TaskQueue.dequeue）；
-   *  running 中杀进程（cancelTag）+ 标记取消（onDone 区分取消/失败） */
+  /** 取消包安装：双路——排队中先出队（TaskQueue.dequeue）；running 中杀进程（cancelTag）+ 标记取消
+   *  （onDone 区分取消/失败）。排队中的行由出队通知收尾（见 install 的 onDrop），这里不重复处理 */
   cancelInstall(name: string): void {
+    const id: string = `${this.cfg.tagPrefix}${name}`;
     // 排队中：直接出队（无 running 进程可杀）
-    if (TaskQueue.dequeue(`${this.cfg.tagPrefix}${name}`)) {
+    if (TaskQueue.dequeue(id)) { return; }
+    // running 中：杀进程 → onDone code≠0 → cancelledPkgs 分支显示「已取消」。
+    // 既不排队也没在跑（占位行是残留的）：只清掉这一行，不登记"取消"——登记了却没有进程可杀，
+    // 这一笔会留到这个包下一次安装失败时，把失败显示成「已取消」
+    if (!TaskQueue.isRunning(id)) {
       this.removeRow(name);
-      DevToast.show(`${name} 已从队列移除`);
+      DevToast.show(`${name} 没有在排队或安装`);
       return;
     }
-    // running 中：杀进程 → onDone code≠0 → cancelledPkgs 分支显示「已取消」
     this.cancelledPkgs.push(name);
-    DevTask.cancelTag(`${this.cfg.tagPrefix}${name}`);
+    DevTask.cancelTag(id);
   }
 
   /** 安装入口：同名在装去重 → 行占位（8% 排队中…）→ 互斥组入队（组空闲直跑） */
@@ -120,14 +124,14 @@ export class PkgInstallFlow {
     for (const item of this.cfg.getInstalling()) {
       if (item.name === name) { DevToast.show(`${name} 正在安装中`); return; }
     }
-    // 命令在入队时冻结（与原实现一致：排队期间版本选择变化不影响已入队任务）
+    // 命令在入队时冻结（排队期间版本选择变化不影响已入队任务）
     const cmd: string = this.cfg.command(name, adapted);
     const row: InstallingPkg = { name: name, progress: 8, phase: '排队中…' };
     this.cfg.setInstalling([...this.cfg.getInstalling(), row]);
     this.cfg.onEnqueued();
     const startInstall: () => void = (): void => {
     // running 接棒即清占位文案（phase='' → 按 stageLabel(progress) 渲染）——
-    // 此前 creepTimer/onLine 只推进 progress、phase 原样保留，running 行一直
+    // creepTimer/onLine 只推进 progress、phase 原样保留的话，running 行会一直
     // 顶着「排队中…」与实时进度并存（队列面板=进行中、卡片=排队中的矛盾根源）
     const startList: InstallingPkg[] = [];
     for (const item of this.cfg.getInstalling()) {
@@ -218,13 +222,26 @@ export class PkgInstallFlow {
         }
       });
     };
-    // 互斥组入队：并发写同 site-packages / 同全局 prefix 是 bug（盘点定论）——串行排队
+    // 互斥组入队：并发写同 site-packages / 同全局 prefix 是 bug——串行排队
     const qpos: number = TaskQueue.enqueue({
       id: `${this.cfg.tagPrefix}${name}`,
       label: `安装 ${name}（${this.cfg.queueGroup}）`,
       group: this.cfg.queueGroup,
       run: startInstall,
+      // 排队中被移出队列（顶栏队列面板的「移除」）：run 不会执行。没有出队通知的话，页面的占位行
+      // （排队中（第 N 位））只有本页取消按钮和安装结束两条路会清，面板移除后它一直留着，
+      // tab 上的「安装中（N）」也不减
+      onDrop: (): void => {
+        this.removeRow(name);
+        DevToast.show(`${name} 已从队列移除`);
+      },
     });
+    if (qpos === -1) {
+      // 同名任务已经在队列里（页面重建后"安装中"列表是空的，队列里的任务还在）：刚摆上的占位行
+      // 名下没有任务，撤回——留着就是一条永远不会动的「排队中…」
+      this.removeRow(name);
+      DevToast.show(`${name} 已在队列中`);
+    }
     if (qpos > 0) {
       const list: InstallingPkg[] = [];
       for (const item of this.cfg.getInstalling()) {

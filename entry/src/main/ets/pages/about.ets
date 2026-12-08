@@ -1,16 +1,19 @@
 /**
  * 关于页 — 严格按老代码 AboutDialog 布局（已上架验证通过的合规内容）
- * 结构：图标+名称+版本 → 应用介绍 → 开发者信息 → 隐私声明(链接) → 开源声明(链接弹窗)
+ * 结构：图标+名称+版本 → 应用介绍 → 开发者信息（官网、项目地址、社区主页） → 隐私声明(链接) → 开源声明(链接弹窗)
  */
 import {
   DevBtn, DevCard, DevStatusDot,
 } from '../common/component';
 import { DevTheme } from '../common/DevTheme';
 import { DevGateService } from '../utils/DevGateService';
-import { common, Want } from '@kit.AbilityKit';
+import { bundleManager, common, Want } from '@kit.AbilityKit';
 
 const PRIVACY_URL: string = 'https://agreement-drcn.hispace.dbankcloud.cn/index.html?lang=zh&agreementId=2086950162705470720';
 const REPO_URL: string = 'https://gitcode.com/OpenHarmonyPCDeveloper/DevBox';
+// 官网和社区主页（项目地址是上面的代码仓库）
+const SITE_URL: string = 'https://ohpcd.atomgit.com/devbox';
+const COMMUNITY_URL: string = 'https://ohpcd.atomgit.com/';
 
 @Component
 export struct AboutPage {
@@ -19,6 +22,21 @@ export struct AboutPage {
   @State showDescriptionDetails: boolean = false;
   @State ossDialogOpen: boolean = false;
   @State ossLicenseExpanded: string = '';
+  /** 应用版本名，取自应用自身的版本信息（与系统显示的版本号、反馈表单里的一致） */
+  @State appVersion: string = '';
+
+  aboutToAppear(): void {
+    this.loadVersion();
+  }
+
+  private async loadVersion(): Promise<void> {
+    try {
+      const info: bundleManager.BundleInfo = await bundleManager.getBundleInfoForSelf(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      this.appVersion = info.versionName;
+    } catch (_) {
+    }
+  }
 
   private openUrl(url: string): void {
     try {
@@ -207,8 +225,10 @@ export struct AboutPage {
             Row() {
               Text($r('app.string.about_4'))
                 .fontSize(DevTheme.FS_H2).fontColor(DevTheme.TEXT_TERTIARY)
-              Text('2.0.0')
-                .fontSize(DevTheme.FS_H2).fontColor(DevTheme.TEXT_TERTIARY)
+              if (this.appVersion !== '') {
+                Text(this.appVersion)
+                  .fontSize(DevTheme.FS_H2).fontColor(DevTheme.TEXT_TERTIARY)
+              }
             }
             if (this.showVersionInfo) {
               Text($r('app.string.about_5'))
@@ -380,7 +400,9 @@ export struct AboutPage {
           Text($r('app.string.about_26'))
             .fontSize(DevTheme.FS_H1).fontWeight(FontWeight.Medium).fontColor(DevTheme.TEXT_PRIMARY).width('100%')
           this.infoRow('开发者', 'OpenHarmony PC Developer Community')
-          this.linkRow('官网', REPO_URL, 'OpenHarmonyPCDeveloper/DevBox')
+          this.linkRow('官网', SITE_URL, 'ohpcd.atomgit.com/devbox')
+          this.linkRow('项目地址', REPO_URL, 'OpenHarmonyPCDeveloper/DevBox')
+          this.linkRow('社区主页', COMMUNITY_URL, 'ohpcd.atomgit.com')
         }
         .width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
         .borderRadius(DevTheme.RADIUS_LG).backgroundColor(DevTheme.BG_CARD)

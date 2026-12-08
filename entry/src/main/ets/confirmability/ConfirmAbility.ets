@@ -24,8 +24,6 @@ import { DevTheme, ThemeMode } from '../common/DevTheme';
 import { AdminClient } from '../utils/AdminServer';
 
 const TAG = 'ConfirmAbility';
-const WINDOW_W = 520;
-const WINDOW_H = 340;
 
 export default class ConfirmAbility extends UIAbility {
 
@@ -33,10 +31,18 @@ export default class ConfirmAbility extends UIAbility {
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, TAG, 'onCreate（敏感操作确认小窗）');
-    AppStorage.setOrCreate('ui_context_ctx', this.context);
+    // 本 Ability 与主窗口在同一个进程里。进程里已经有主窗口时保留它的上下文：确认窗口关闭后
+    // 自己的上下文就销毁了，覆盖掉主窗口的，下载、安装、显示主窗口时会拿到一个已销毁的上下文
+    // （DevPython 团队读代码时发现）。只在确认窗口是本进程第一个窗口时（从通知单独拉起）才注入
+    if (AppStorage.get<common.UIAbilityContext>('ui_context_ctx') === undefined) {
+      AppStorage.setOrCreate('ui_context_ctx', this.context);
+    }
     // 独立拉起时本进程可能是首个宿主——同样注入 tokenDir（与 EntryAbility 幂等）
     AdminClient.setTokenDir(this.context.filesDir);
     AppStorage.setOrCreate('mcp_confirm_decided', false);
+    // AppStorage 随进程存活：上一个窗口实例留下的"关窗中/迟到请求"标记不能带进新实例
+    AppStorage.setOrCreate('mcp_confirm_closing', false);
+    AppStorage.setOrCreate('mcp_confirm_late', '');
     this.bridge(want);
   }
 
@@ -52,11 +58,16 @@ export default class ConfirmAbility extends UIAbility {
 
   /** Want 参数（mcp_confirm_op/title/body）→ AppStorage，页面直读。
    *  每次写入新 op 同步重置 decided 标记——singleton 复用窗口时若沿用上一次
-   *  的 decided=true，onDestroy 兜底 reject 将永久失效（审计 6-1）。 */
+   *  的 decided=true，onDestroy 兜底 reject 将永久失效。 */
   private bridge(want: Want): void {
     const op = `${want.parameters?.['mcp_confirm_op'] ?? ''}`;
     if (op === '') { return; }
     AppStorage.setOrCreate('mcp_confirm_decided', false);
+    // 关窗已经在进行时才到的请求：窗口马上就要销毁，这条没人处理过——记下操作号，
+    // onDestroy 不把它兜底作废（通知还在，用户再点一次即可）
+    if (AppStorage.get<boolean>('mcp_confirm_closing') ?? false) {
+      AppStorage.setOrCreate('mcp_confirm_late', op);
+    }
     AppStorage.setOrCreate('mcp_confirm', JSON.stringify({
       op: op,
       title: `${want.parameters?.['mcp_confirm_title'] ?? 'DevBox 敏感操作确认'}`,
@@ -71,7 +82,7 @@ export default class ConfirmAbility extends UIAbility {
   onWindowStageCreate(windowStage: window.WindowStage): void {
     hilog.info(0x0000, TAG, 'onWindowStageCreate');
     this.windowStageRef = windowStage;
-    // 主题先于 loadContent 恢复（防首帧明暗错配——主应用同款教训）
+    // 主题先于 loadContent 恢复（防首帧明暗错配，与主应用的做法一致）
     this.restoreTheme().then((mode: ThemeMode) => {
       this.lastColorMode = mode === 'dark'
         ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
@@ -92,8 +103,8 @@ export default class ConfirmAbility extends UIAbility {
     });
   }
 
-  /** 窗口规格（多时机重申——系统门控时机不定）：decor 隐藏+三键区 0+锁尺寸+透明底。
-   *  每调用独立防护 + Promise catch（此前 resize/resizeByDrag 静默失败不可见）。 */
+  /** 窗口规格（多时机重申——系统门控时机不定）：decor 隐藏+三键区 0+锁尺寸。
+   *  每调用独立防护 + Promise catch（否则 resize/resizeByDrag 失败时静默、不可见）。 */
   private applyWindowSpec(stage: window.WindowStage, label: string): void {
     stage.getMainWindow().then((w: window.Window) => {
       const pc = (name: string, p: Promise<void>): void => {
@@ -110,8 +121,8 @@ export default class ConfirmAbility extends UIAbility {
         w.setWindowDecorHeight(0);
         w.setDecorButtonStyle({ colorMode: this.lastColorMode });
         // 尺寸由 module.json5 min=max 静态锁死（官方方案，系统禁拖拽）——不调 resize
-        // 窗口背景透明：卡片圆角外四角透出桌面（setWindowBackgroundColor 为同步 void）
-        w.setWindowBackgroundColor('#00000000');
+        // （不设窗口背景色：卡片铺满整个窗口，用不到窗口底色；那个接口在 2in1 设备类型上
+        // 编译器提示不可用）
         hilog.info(0x0000, TAG, 'spec applied@%{public}s', label);
       } catch (e) {
         hilog.error(0x0000, TAG, 'spec sync failed@%{public}s: %{public}s', label, JSON.stringify(e) ?? '');
@@ -131,7 +142,8 @@ export default class ConfirmAbility extends UIAbility {
     try {
       const req: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
       const op: string = `${req['op'] ?? ''}`;
-      if (op !== '') {
+      // 关窗期间才到的请求没人处理过：不作废（见 bridge）
+      if (op !== '' && op !== (AppStorage.get<string>('mcp_confirm_late') ?? '')) {
         AdminClient.post(`confirm.reject:${op}`).then((_ok: boolean) => {});
       }
     } catch (_) {

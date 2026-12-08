@@ -1,6 +1,7 @@
 /**
  * Java 管理（RuntimeMgr 公共件 · BiShengJDK）
- * 特化钩子：DevEnvPaths.ensureJavaHome（ohpcd devenv 块内 JAVA_HOME）
+ * 特化：JAVA_HOME 行由安装配方写入 ohpcd devenv 托管块（配方 shell_rc 步骤，
+ * 见 DevEnvInstall.actShellRc）
  */
 import {
   LangRuntimePage,

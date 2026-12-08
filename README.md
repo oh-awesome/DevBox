@@ -8,8 +8,9 @@
 - **语言环境**：Python / Java（BiShengJDK）/ Rust / Node.js / Lua / Perl / Go / PHP
   的版本选择、安装、多版本切换、卸载（manifest 声明式协议驱动，安装产物随版本目录隔离、卸载即净）
 - **通用工具**：60+ 鸿蒙化命令行工具（git / cmake / ninja / gdb 等）的搜索、安装与依赖展示
+- **C / C++ 工具链**：clang / clang++、CMake、Ninja、Make 的检测与安装（随命令行工具包安装），Conan 默认配置自动适配本机编译器
 - **包生态**：HarmonyBrew（鸿蒙版 Homebrew）、Conan（C/C++ 组件库）、pip / npm 全局包与镜像源管理
-- **环境变量**：`.zshrc` / `.bashrc` 的结构化编辑、多文件同步、DevBox 托管块保护
+- **环境变量**：`.zshrc` / `.bashrc` 的结构化编辑——PATH 与多值变量按生效顺序管理，变量可增删改和排序，多文件同步，DevBox 托管块保护
 - **MCP 服务**：内置 47 工具的 Model Context Protocol 服务器（本机 18765 端口），
   Claude 等 AI 应用可直接查询与操作开发环境；危险操作强制设备确认
 - **环境体检**：运行时 / PATH / 镜像源连通性一键检测与修复引导
@@ -59,6 +60,7 @@ python run_all.py [workdir]           # 全量（含真实安装链路 E2E）
 | [权限说明](docs/权限说明.md) | 权限清单、用途与不可替代性 |
 | [商用发布范围](docs/商用发布-功能范围.md) | 发布裁剪范围与恢复开关 |
 | [反馈提交接口](docs/反馈提交接口文档.md) | 应用内反馈的社区 Issue 提交接口 |
+| [更新日志](ReleaseNote.md) | 各版本的新增与修复 |
 
 ## License
 

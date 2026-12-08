@@ -12,6 +12,7 @@ import { DevEnvPaths } from '../utils/DevEnvPaths';
 import { RuntimeMgr, RuntimeInstalled } from '../utils/RuntimeMgr';
 import { EnvStore } from '../utils/EnvStore';
 import { BrewEnv } from '../utils/BrewEnv';
+import { CppToolchain, CppToolInfo } from '../utils/CppToolchain';
 import fs from '@ohos.file.fs';
 
 
@@ -76,12 +77,15 @@ export struct OverviewPage {
       });
     }
     if (cachedCards.length > 0) {
-      // 有缓存：立即渲染旧数据，不再扫描（数据在首扫/任务完成/手动刷新时更新）
+      // 有缓存：立即渲染旧数据，同时在后台重扫一次（不显示加载占位），结果出来后替换。
+      // 本页没有显示的时候，用户可能在别的页面上安装、卸载过工具（例如在 C / C++ 页安装
+      // 命令行工具），本页收不到任务完成的通知，只显示缓存会是过期的结果
       this.cards = cachedCards;
       this.hasAnyEnv = cachedHasAnyEnv;
       this.installedCount = cachedInstalledCount;
       this.probing = false;
       this.probedOnce = true;
+      this.probeAll(true);
       return;
     }
     this.probeAll();
@@ -175,29 +179,36 @@ export struct OverviewPage {
    * 原实现 15 个同步 execSync 在 UI 线程逐个 spawn（数百 ms~秒级阻塞，切页卡顿主因），
    * 现合并为一条带 KEY| 前缀标记的命令，DevTask.shell 异步执行，回调后构建卡片。
    * 首个非空行 = grep -v '^$' | head -1（设备精简 shell 无 awk，只用具名验证过的命令）。
+   * quiet：不进入加载状态（页面上正显示着上一次的卡片，后台重扫后替换）
    */
-  probeAll(): void {
-    this.probing = true;
+  probeAll(quiet: boolean = false): void {
+    if (!quiet) {
+      this.probing = true;
+    }
     const H = HOME_PATH;
     const FL = `| grep -v '^$' | head -1`;
     // 语言版本/PYREG 不再 shell 探测——改走页面同源数据层（RuntimeMgr.detectInstalled：
     // 账本+current 链接），纵览卡与各语言页状态严格一致（shell PATH 探测会与页面显示不一致）
     const script: string =
       `echo "CREG|$( (cat ${H}/usr/local/.devbox/registry.json 2>/dev/null || echo '{}') | tr -d '\\n' | tr -d '\\r')"; ` +
-      `echo "BRV|$(${BrewEnv.brew()} --version 2>/dev/null ${FL})"; ` +
+      `echo "BRV|$(${BrewEnv.entry()} --version 2>/dev/null ${FL})"; ` +
       `echo "GITV|$(git --version 2>/dev/null ${FL})"; ` +
       `echo "CMV|$(cmake --version 2>/dev/null ${FL})"; ` +
       `echo "ZSHRC|__BEGIN__"; cat ${H}/.zshrc 2>/dev/null; echo "__END__"`;
     const out: string[] = [];
-    DevTask.shell(script, (t: string, _e: boolean) => {
+    // 先执行 ~/.zshrc 里 DevBox 托管块的环境设置：cmake 这类 DevBox 装的工具，应用进程自己的 PATH 里没有
+    DevTask.shell(DevEnvPaths.managedEnvPrefix() + script, (t: string, _e: boolean) => {
       out.push(t);
     }, (_ok: boolean, _d: string) => {
-      this.applyProbeOutput(out);
+      // C / C++ 卡和 C / C++ 页同一判据：按探测到的、能编译的编译器算
+      CppToolchain.probe('clang').then((info: CppToolInfo) => {
+        this.applyProbeOutput(out, info.version);
+      });
     });
   }
 
   /** 解析批量探测输出并构建环境卡片 */
-  private applyProbeOutput(lines: string[]): void {
+  private applyProbeOutput(lines: string[], clangVer: string = ''): void {
     const map: Record<string, string> = {};
     let zshrc: string = '';
     let inZsh: boolean = false;
@@ -263,6 +274,19 @@ export struct OverviewPage {
       });
     }
 
+    // C / C++ 卡：按探测到的编译器（与 C / C++ 页同判据）
+    const clv = clangVer;
+    // 没检测到编译器时与 C / C++ 页同一规则区分：装过命令行工具（安装记录或目录还在）是「未检测到」，
+    // 没装过才是「未安装」
+    const cltInstalled: boolean = clv === '' && RuntimeMgr.installedNow('commandline-tools').vers.length > 0;
+    list.push({
+      key: 'cpp', title: 'C / C++',
+      main: clv !== '' ? `clang ${clv}` : cltInstalled ? '未检测到' : '未安装',
+      detail: clv !== '' ? '编译器已就绪 · 点击查看'
+        : cltInstalled ? '命令行工具已安装，修复办法见 C / C++ 页 · 点击查看' : '安装命令行工具 · 点击查看',
+      status: clv !== '' ? 1 : 0,
+    });
+
     const pkgCount = this.countKeys(map['CREG'] ?? '{}');
     list.push({
       key: 'conan', title: 'Conan',
@@ -282,7 +306,7 @@ export struct OverviewPage {
     // ── 工具卡：与通用工具页同判据（fs 扫 usr/local 目录），状态灯=已装工具数 ──
     const gitv = this.verOf(map['GITV'] ?? '');
     const cmakev = this.verOf(map['CMV'] ?? '');
-    // 审计一致性修复：排除表 java→BiShengJDK（实际目录名）+ 补 go/packages/lib/share；
+    // 排除表 java→BiShengJDK（实际目录名）及 go/packages/lib/share；
     // 加空壳深检（与 common_tools 页同判据——空目录不算已装）
     const runtimeDirs: Set<string> = new Set<string>(['python', 'BiShengJDK', 'rust', 'node', 'lua', 'perl', 'php', 'go', 'ruby', 'bun', 'bin', 'current', 'packages', 'lib', 'share', 'include']);
     let toolCount = 0;
@@ -383,7 +407,7 @@ export struct OverviewPage {
 
 
   /**
-   * 运行环境提示横幅（2026-11-16 终版）：一句话说明 + 【详细指导】按钮
+   * 运行环境提示横幅：一句话说明 + 【详细指导】按钮
    * 跳关于页的环境准备指南。不拦截任何功能。
    */
   @Builder
@@ -456,9 +480,7 @@ export struct OverviewPage {
         .backgroundColor(DevTheme.BG_CARD)
         .border({ width: 1, color: DevTheme.BORDER })
 
-        // ─── [统计区已移除] ───
-
-        // ─── 运行环境提示（2026-11-16 终版：只提醒不检查——检测通道均不可用）───
+        // ─── 运行环境提示（只提醒不检查——检测通道均不可用）───
         this.buildEnvTipBanner()
 
         // ─── 首次探测中：加载动效（复访/缓存路径直接渲染卡片） ───

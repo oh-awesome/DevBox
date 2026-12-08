@@ -5,6 +5,7 @@ dump.py —— uitest dumpLayout 首帧读取（仅应用重启后可信；换�
 """
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -16,10 +17,21 @@ def _sh(cmd: str, timeout: float = 60) -> str:
 
 
 def fresh_dump(workdir: str, name: str = 'dump') -> dict:
-    """重启后首次 dump（可信窗口）→ 返回解析后的根节点"""
+    """重启后首次 dump（可信窗口）→ 返回解析后的根节点。
+    回传前先删掉同名旧文件，回传后文件不存在就抛错：回传失败时读到的会是上一次的旧画面
+    （workdir 写成 C:/… 时 hdc 把本地路径当成相对路径，回传报错，
+    而之后每一次"读屏"都在读几分钟前的旧文件，用例据此判断终端在前台，一直卡在备份那一步）。
+    workdir 用反斜杠写法或相对路径"""
+    local = f'{workdir}/{name}.json'
+    try:
+        os.remove(local)
+    except OSError:
+        pass
     _sh(f'hdc shell "uitest dumpLayout -p /data/local/tmp/{name}.json"')
-    _sh(f'hdc file recv /data/local/tmp/{name}.json {workdir}/{name}.json')
-    with open(f'{workdir}/{name}.json', 'rb') as f:
+    _sh(f'hdc file recv /data/local/tmp/{name}.json {local}')
+    if not os.path.isfile(local):
+        raise RuntimeError(f'布局文件没有回传到本地（workdir 要用反斜杠或相对路径）: {local}')
+    with open(local, 'rb') as f:
         raw = f.read().decode('utf-8', errors='replace')
     try:
         return json.loads(raw)

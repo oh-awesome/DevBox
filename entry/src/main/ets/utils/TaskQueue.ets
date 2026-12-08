@@ -1,11 +1,11 @@
 /**
- * TaskQueue —— 分组任务队列（P1：安装排队而非拒绝）
+ * TaskQueue —— 分组任务队列（安装排队而非拒绝）
  *
- * 互斥组模型（按共享资源划分，组间真并发——见 2026-11-11 盘点）：
+ * 互斥组模型（按共享资源划分，组间真并发）：
  *  - G1 运行时组（install/uninstall/switch）：共写 ~/usr/local 链接/PATH/shell_rc
  *  - G2 pip 组：并发写同 site-packages
  *  - G3 npm 组：并发写同全局 prefix
- * 队列内存态（重启清空）——安装幂等+断点续传在，可接受。
+ * 队列内存态（重启清空）——安装幂等，没执行的任务重新发起即可。
  */
 
 import hilog from '@ohos.hilog';
@@ -15,6 +15,7 @@ export interface QueueTask {
   label: string;           // 展示名（如 "安装 node 24.19.0"）
   group: string;           // 互斥组（'runtime'/'pip'/'npm'）
   run: () => void;         // 实际执行体（ claim 释放时由队列调度）
+  onDrop?: () => void;     // 排队中被移出队列（取消）时通知：run 不会执行，等这个任务结果的调用方据此收尾
 }
 
 interface QueueState {
@@ -91,15 +92,45 @@ export class TaskQueue {
     }
   }
 
-  /** 出队（排队中的任务取消；running 不受影响——运行中取消走各自 cancel 通道） */
+  /** 该 id 的任务是不是某个组此刻正在跑的那个。取消类入口据此分流：排队中的走 dequeue，
+   *  running 的走各自的 cancel 通道——两头都不是时哪一边都不该登记 */
+  static isRunning(id: string): boolean {
+    let running: boolean = false;
+    TaskQueue.groups.forEach((st: QueueState, _k: string) => {
+      if (st.running !== null && st.running.id === id) { running = true; }
+    });
+    return running;
+  }
+
+  /** 出队（排队中的任务取消；running 不受影响——运行中取消走各自 cancel 通道）。
+   *  被移出的任务带 onDrop 时逐个通知。只把它从队列里拿掉的话：run 不会执行，等这个任务结果的
+   *  调用方（RuntimeMgr.install / uninstall / setActive 的调用方）永远等不到回调——MCP 派发链停在
+   *  "启动中"，工具页的卸载链无人收尾。通知放在遍历之后：被通知的调用方可能入队 / 出队别的任务 */
   static dequeue(id: string): boolean {
     let removed = false;
+    const dropped: QueueTask[] = [];
     TaskQueue.groups.forEach((st: QueueState, _k: string) => {
       const before: number = st.pending.length;
-      st.pending = st.pending.filter((t: QueueTask): boolean => t.id !== id);
+      st.pending = st.pending.filter((t: QueueTask): boolean => {
+        if (t.id === id) {
+          dropped.push(t);
+          return false;
+        }
+        return true;
+      });
       if (st.pending.length < before) { removed = true; }
     });
     if (removed) { TaskQueue.notify(); }
+    for (let i = 0; i < dropped.length; i++) {
+      const notifyDrop = dropped[i].onDrop;
+      if (notifyDrop !== undefined) {
+        try {
+          notifyDrop();
+        } catch (e) {
+          hilog.error(0x0000, 'testTag', 'TaskQueue.onDrop %{public}s failed: %{public}s', dropped[i].id, `${e}`);
+        }
+      }
+    }
     return removed;
   }
 

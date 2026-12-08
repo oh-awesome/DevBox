@@ -5,6 +5,7 @@
 import { LangRuntimePage, LangRuntimeConfig, DevChip, DevBtn, DevKVRow } from '../common/component';
 import { DevTheme } from '../common/DevTheme';
 import { DevTask } from '../utils/DevTask';
+import { DevEnvPaths } from '../utils/DevEnvPaths';
 import { FeatureScope } from '../utils/FeatureScope';
 
 
@@ -53,10 +54,11 @@ export struct GoManager {
   }
 
   private refresh(): void {
-    // 审计 C-P0-2：此前 onLine 回调为空——goproxy 永远空串，页面恒显"默认"。
+    // onLine 回调不能为空，否则 goproxy 永远空串，页面恒显"默认"。
     // 收集输出，完成后赋值+匹配
     const out: string[] = [];
-    DevTask.shell(`go env GOPROXY 2>/dev/null`,
+    // 先执行 ~/.zshrc 里 DevBox 托管块的环境设置，go 按新开终端的 PATH 找
+    DevTask.shell(`${DevEnvPaths.managedEnvPrefix()}go env GOPROXY 2>/dev/null`,
       (t: string, _e: boolean) => { if (t.trim() !== '') { out.push(t.trim()); } },
       (_ok: boolean, _d: string) => {
         this.goproxy = out.join('\n').trim();
@@ -72,7 +74,7 @@ export struct GoManager {
   }
 
   private apply(url: string): void {
-    DevTask.shell(`go env -w GOPROXY=${url}`, (_t, _e) => {}, (_ok, _d) => {});
+    DevTask.shell(`${DevEnvPaths.managedEnvPrefix()}go env -w GOPROXY=${url}`, (_t, _e) => {}, (_ok, _d) => {});
     this.refresh();
   }
 

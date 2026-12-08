@@ -31,6 +31,7 @@ import { DevEnvPaths } from '../utils/DevEnvPaths';
 import { DevGateService } from '../utils/DevGateService';
 import { BrewCatalogService } from '../utils/BrewCatalogService';
 import { ConanCatalogService } from '../utils/ConanCatalogService';
+import { ServicePorts } from '../utils/ServicePorts';
 
 
 
@@ -61,6 +62,13 @@ export default class TrayAbility extends UIAbility {
 
   private mcp: McpServer | null = null;
   private admin: AdminServer | null = null;
+  /** MCP 最近一次启动失败的原因（空串 = 没有失败在身）。监听是异步的，主进程开启后经管理
+   *  通道的 status 查询启动结果：命令送达不代表服务起来了 */
+  private mcpStartError: string = '';
+  /** MCP 正在启动（监听结果还没回来） */
+  private mcpStarting: boolean = false;
+  /** 启动序号：启动结果回来时对不上，说明期间已经收到停止，这一次的结果作废 */
+  private startSeq: number = 0;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, TAG, 'onCreate: tray-bound background process starting');
@@ -69,7 +77,7 @@ export default class TrayAbility extends UIAbility {
 
     // 管理通道常驻（即使 MCP 未启动，主进程也能通过它拉起服务）
     AdminServer.initToken(this.context.filesDir);
-    this.admin = new AdminServer(18766, new TrayAdminHandler(this));
+    this.admin = new AdminServer(ServicePorts.ADMIN, new TrayAdminHandler(this));
     this.admin.start();
 
     // MCP 敏感操作确认中心（通知+WantAgent 拉前台确认；McpToolRegistry 确认门依赖）
@@ -92,9 +100,9 @@ export default class TrayAbility extends UIAbility {
     ConanCatalogService.init(this.context);
     ConanCatalogService.ensure();
 
-    // brew PATH 优先位水化（审计 F2）：本进程独立于主进程——MCP uninstall_runtime
-    // 等任务经本进程调 DevEnvPaths.rewriteEnvBlock，静态位不水化会用 rank 3
-    // 静默回写块序（UI 开关仍亮的假象）。镜像 EntryAbility 的水化语义。
+    // brew PATH 优先位水化：本进程独立于主进程——MCP uninstall_runtime
+    // 等任务经本进程调 DevEnvPaths.rewriteEnvBlock，静态位不水化会把块内 brew
+    // eval 行写回 PATH 行之前（UI 开关仍亮的假象）。镜像 EntryAbility 的水化语义。
     BrewPathPrefs.get(this.context).then((on: boolean) => {
       DevEnvPaths.brewPathPriority = on;
     });
@@ -106,17 +114,16 @@ export default class TrayAbility extends UIAbility {
     PyCatalogService.init(this.context);
     PyCatalogService.ensure();
 
-    // 冷启动带 action.mcp.start（UI 首次开启 MCP 的拉起路径）：直接启动并持久化
+    // 冷启动带 action.mcp.start（UI 首次开启 MCP 的拉起路径）：直接启动，启动成功才保存为开启
     const action: string = want.action ?? '';
     if (action === 'action.mcp.start') {
-      this.startMcp();
-      McpPrefs.setMcpEnabled(this.context, true);
+      this.startMcp(true);
       return;
     }
     // 常规启动：按上次持久化的开关状态决定是否拉起 MCP Server（默认关闭，用户主动开启后才持久化为开）
     McpPrefs.getMcpEnabled(this.context).then((on: boolean) => {
       if (on) {
-        this.startMcp();
+        this.startMcp(false);
       } else {
         hilog.info(0x0000, TAG, 'MCP disabled by user preference, server not started');
       }
@@ -127,8 +134,7 @@ export default class TrayAbility extends UIAbility {
     const action: string = want.action ?? '';
     hilog.info(0x0000, TAG, 'onNewWant: action=%{public}s', action);
     if (action === 'action.mcp.start') {
-      this.startMcp();
-      McpPrefs.setMcpEnabled(this.context, true);
+      this.startMcp(true);
     } else if (action === 'action.mcp.stop') {
       this.stopMcp();
       McpPrefs.setMcpEnabled(this.context, false);
@@ -155,9 +161,10 @@ export default class TrayAbility extends UIAbility {
       return JSON.stringify({ 'pending': McpConfirm.count() });
     }
     if (cmd === 'mcp.start') {
-      this.startMcp();
-      McpPrefs.setMcpEnabled(this.context, true);
-      return '{"ok":true,"mcp":true}';
+      this.startMcp(true);
+      const running: boolean = this.mcp !== null && this.mcp.isRunning();
+      // 监听结果还没有回来时 mcp 为 false、pending 为 true（结果经 status 查询）
+      return running ? '{"ok":true,"mcp":true}' : '{"ok":true,"mcp":false,"pending":true}';
     }
     if (cmd === 'mcp.stop') {
       this.stopMcp();
@@ -166,7 +173,9 @@ export default class TrayAbility extends UIAbility {
     }
     if (cmd === 'status') {
       const running: boolean = this.mcp !== null && this.mcp.isRunning();
-      return running ? '{"mcp":true}' : '{"mcp":false}';
+      if (running) { return '{"mcp":true}'; }
+      // failed：最近一次启动失败，之后没有再启动成功——主进程据此把开关拨回并提示原因
+      return this.mcpStartError === '' ? '{"mcp":false}' : '{"mcp":false,"failed":true}';
     }
     if (cmd === 'ui.show') {
       // 拉起/前置主窗口（托盘远程路径；startAbility 后由 EntryAbility onStart 的 show 兜底）
@@ -184,15 +193,41 @@ export default class TrayAbility extends UIAbility {
     return '{"ok":false}';
   }
 
-  private startMcp(): void {
-    if (this.mcp === null) {
-      this.mcp = new McpServer(18765);
+  /** 启动 MCP Server。监听的结果异步返回：成功才算启动（persistOn 时同时保存为开启）；
+   *  失败（端口被占用等）记下原因、按关闭保存。不论结果都按开启保存的话，界面会显示运行中，
+   *  服务其实没有起来 */
+  private startMcp(persistOn: boolean): void {
+    if (this.mcp !== null && this.mcp.isRunning()) {
+      if (persistOn) { McpPrefs.setMcpEnabled(this.context, true); }
+      return;
     }
-    this.mcp.start();
-    hilog.info(0x0000, TAG, 'MCP Server started on :18765');
+    if (this.mcpStarting) { return; }
+    if (this.mcp === null) {
+      this.mcp = new McpServer(ServicePorts.MCP);
+    }
+    const srv: McpServer = this.mcp;
+    const seq: number = ++this.startSeq;
+    this.mcpStarting = true;
+    this.mcpStartError = '';
+    srv.start((ok: boolean, reason: string) => {
+      // 结果回来之前收到过停止：这一次的启动已经作废，状态以停止后的为准
+      if (seq !== this.startSeq) { return; }
+      this.mcpStarting = false;
+      if (ok) {
+        hilog.info(0x0000, TAG, 'MCP Server started on :%{public}d', ServicePorts.MCP);
+        if (persistOn) { McpPrefs.setMcpEnabled(this.context, true); }
+        return;
+      }
+      hilog.error(0x0000, TAG, 'MCP Server start FAILED: %{public}s', reason);
+      this.mcpStartError = reason;
+      this.mcp = null;
+      McpPrefs.setMcpEnabled(this.context, false);
+    });
   }
 
   private stopMcp(): void {
+    this.startSeq++;
+    this.mcpStarting = false;
     if (this.mcp !== null) {
       this.mcp.stop();
       this.mcp = null;

@@ -150,7 +150,7 @@
     },
     {
       "name": "component_21",
-      "value": "正在取消…（已下载部分保留断点，重新安装可续传）"
+      "value": "正在取消…"
     },
     {
       "name": "component_22",
@@ -250,7 +250,7 @@
     },
     {
       "name": "about_5",
-      "value": "构建版本 20261116"
+      "value": "构建版本 20261209"
     },
     {
       "name": "about_6",
@@ -390,7 +390,7 @@
     },
     {
       "name": "common_tools_2",
-      "value": "正在取消…（断点保留）"
+      "value": "正在取消…"
     },
     {
       "name": "common_tools_3",
@@ -413,28 +413,12 @@
       "value": "已还原到文件当前内容"
     },
     {
-      "name": "env_manager_3",
-      "value": "已取消保存"
-    },
-    {
       "name": "env_manager_4",
       "value": "加载中…"
     },
     {
       "name": "env_manager_5",
       "value": "已失效"
-    },
-    {
-      "name": "env_manager_6",
-      "value": "变量"
-    },
-    {
-      "name": "env_manager_7",
-      "value": "值"
-    },
-    {
-      "name": "env_manager_8",
-      "value": "请先选择一行变量"
     },
     {
       "name": "env_manager_9",
@@ -493,6 +477,14 @@
       "value": "点文件（如 .profile）也可见可选；文件不存在时用「新建」，系统选择器中选位置、命名后自动创建"
     },
     {
+      "name": "env_manager_23",
+      "value": "文件在磁盘上已被其他程序修改或删除，本次未保存（避免覆盖）。请刷新后重新编辑"
+    },
+    {
+      "name": "env_manager_24",
+      "value": "变量名已存在"
+    },
+    {
       "name": "go_manager_1",
       "value": "等价命令：go env -w GOPROXY=<url>"
     },
@@ -538,7 +530,7 @@
     },
     {
       "name": "harmonybrew_11",
-      "value": "brew 命令优先于其他环境"
+      "value": "开启后 brew 命令固定排在最前"
     },
     {
       "name": "harmonybrew_12",
