@@ -1391,6 +1391,12 @@ export class DevEnvPaths {
     return [span.start, span.end, span.closed ? 1 : 0];
   }
 
+  /** 托管块结束标记的原文。环境变量页把 ~/.zshrc 的托管块复制到别的配置文件时，源文件里的块
+   *  缺结束标记的话，复制过去的那一块按闭合的写 */
+  static managedBlockEndMark(): string {
+    return BLOCK_END;
+  }
+
   /** 官方 brew eval 行的识别（环境变量页的 PATH 顺序模型用）：与写块、卸载、注册态判定
    *  共用上面同一个逐字比对，那一行的文本不在别处复制 */
   static isBrewEvalLine(line: string): boolean {

@@ -56,6 +56,16 @@ class SourceInfo {
   missing: boolean = false;  // 磁盘文件不存在（其他应用删除等，需有可见标识）
 }
 
+/** 一次同步要写进目标文件的内容，都取自源文件、逐字复制 */
+class SyncCopy {
+  pre: string[] = [];     // 源文件里排在托管块前面的行
+  post: string[] = [];    // 源文件里排在托管块后面的行（源文件没有托管块时都在这里）
+  block: string[] = [];   // 源文件的托管块：两条标记行和中间的每一行，按原顺序。不复制托管块时为空
+  drop: number[] = [];    // 目标文件里要删掉的行（文件里的行下标）：旧版同步写进去的拼接行
+  vars: number = 0;       // 复制的变量个数
+  blocker: string = '';   // 这次同步不能执行的原因；'' 表示可以
+}
+
 @Entry
 @Component
 export struct EnvManager {
@@ -1266,42 +1276,226 @@ export struct EnvManager {
     return null;
   }
 
-  /** 同步用的行：源变量的**用户行逐字复制**（含行尾注释与原有引号写法）。返回 null 表示
-   *  这一条不能由 DevBox 同步（原因由调用方统一提示，整次同步不执行）。
-   *  · 只取用户行，不取托管块里的行：块内 PATH=$PATH、JAVA_HOME… 是 DevBox 维护的，
-   *    复制到别的文件只是一份会过期的快照
-   *  · 逐字复制而不是重新加引号：裸值行里的 ~ 会展开、多行定义是逐行叠加生效的
-   *    （`PATH=/a:$PATH` 之后再 `PATH=/b:$PATH`，最终是 /b:/a:$PATH），任何"重新拼成一个
-   *    值"的写法（按 : 拼接原始值、套引号）都会改变最终结果
-   *  · 只有托管块里定义的变量没有用户行可复制：按生效值写一行（覆盖式写入目标文件正是
-   *    用户要的）；~ 在引号里不展开，这类值不同步 */
-  private syncExportLines(src: VarItem, fromId: string): string[] | null {
-    const userLines: string[] = [];
-    for (const fl of this.getFileLines(fromId)) {
-      // 写在条件 / 循环 / 函数里的定义不同步：离开那段代码，"条件成立时才有值"就成了"总是有值"
-      if (fl.inManagedBlock || !fl.isExport || fl.inCompound) { continue; }
-      for (const ln of src.lineNums) {
-        // CRLF 文件里的行带着 \r：目标文件未必也是 CRLF，行尾的 \r 去掉，换行由目标文件决定
-        // 文件第一行的文字带着 BOM：复制到别的文件时不能带过去
-        if (ln === fl.lineNum) { userLines.push(EnvFileModel.withoutBom(fl.text).replace(/\r$/, '')); break; }
-      }
-    }
-    if (userLines.length > 0) {
-      return userLines;
-    }
-    if (src.value.includes('~')) {
-      return null;
-    }
-    return [`export ${src.name}=${EnvFileModel.quoteExportValue(src.value)}`];
+  /** 复制到别的文件时的一行原文：CRLF 文件里的行带着 \r，目标文件未必也是 CRLF，行尾的 \r 去掉，
+   *  换行由目标文件决定；文件第一行的文字带着 BOM，不能带进别的文件 */
+  private syncLineText(t: string): string {
+    return EnvFileModel.withoutBom(t).replace(/\r$/, '');
   }
 
-  /** 这一条不能由 DevBox 同步的原因；返回 '' 表示可以（具体能不能原样复制见 syncExportLines）。
+  /** 文件各行原文（按 \n 切开）里托管块的那几行：两条标记行和中间的每一行。文件里没有托管块时为空 */
+  private syncBlockTexts(lines: string[]): string[] {
+    const out: string[] = [];
+    const range: number[] = DevEnvPaths.managedBlockRange(lines);
+    if (range[0] < 0) { return out; }
+    // 闭合的块：range[1] 是结束标记；缺结束标记时块内行到 range[1] 之前为止（见 managedBlockRange）
+    const last: number = range[2] === 1 ? range[1] : range[1] - 1;
+    for (let i: number = range[0]; i <= last; i++) { out.push(this.syncLineText(lines[i])); }
+    return out;
+  }
+
+  /** 两组行的文字是否完全相同（逐行逐字） */
+  private sameTexts(a: string[], b: string[]): boolean {
+    if (a.length !== b.length) { return false; }
+    for (let i: number = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) { return false; }
+    }
+    return true;
+  }
+
+  /** 这次同步要写进目标文件的内容，都取自源文件的快照、逐字复制（不能同步时 blocker 说明原因）。
+   *  · 托管块：copyBlock 时整块复制（两条标记行和中间的每一行，用户在 PATH 列表里挪进去的自己的
+   *    PATH 行也在内）。DevBox 工具目录的 PATH 行、brew 的 eval 行都在其中，在目标文件里同样由
+   *    DevBox 管理
+   *  · 变量：目标文件里没有的变量，把它在源文件里的用户行按原顺序复制（行尾注释、引号写法不变）。
+   *    写在条件 / 循环 / 函数里的定义不同步：离开那段代码，"条件成立时才有值"就成了"总是有值"。
+   *    定义全部在托管块里的变量不单独写，随托管块整块复制
+   *  · 源文件里写在托管块外面的官方 brew eval 行，目标文件里一处 brew eval 行都没有时也复制
+   *  · 复制的行按它在源文件里和托管块的先后分成两段：排在块前面的（pre）、排在块后面的（post）
+   *  · 目标文件里可能留有旧版同步写入的行（export PATH=/a:/b:…）：旧版给只在托管块里定义的变量
+   *    按生效值拼了这样一行。它不是用户写的，托管块复制过去之后和块里的定义重复，值也只是写入
+   *    当时的快照。目标文件里的行和按现在的源文件拼出来的那一行逐字相同时删掉（drop），其余的行不动 */
+  private planSync(fromLines: FileLine[], fromId: string, tLines: FileLine[], copyBlock: boolean): SyncCopy {
+    const plan: SyncCopy = new SyncCopy();
+    const srcTexts: string[] = [];
+    for (const fl of fromLines) { srcTexts.push(fl.text); }
+    const srcRange: number[] = DevEnvPaths.managedBlockRange(srcTexts);
+    const hasSrcBlock: boolean = srcRange[0] >= 0;
+    // 源文件托管块的最后一行：闭合的块是结束标记，缺结束标记时是最后一行块内行
+    const srcLast: number = srcRange[2] === 1 ? srcRange[1] : srcRange[1] - 1;
+    const inSrcBlock = (ln: number): boolean => {
+      return copyBlock && hasSrcBlock && ln >= srcRange[0] && ln <= srcLast;
+    };
+    const srcVars: VarItem[] = EnvFileModel.listVariables(fromLines);
+    const existing: VarItem[] = EnvFileModel.listVariables(tLines);
+    const wanted: number[] = [];
+    for (const src of srcVars) {
+      let found: boolean = false;
+      for (const t of existing) {
+        if (t.name === src.name) { found = true; break; }
+      }
+      if (found) { continue; }
+      let outside: number = 0;
+      for (const ln of src.lineNums) {
+        if (!inSrcBlock(ln)) { outside++; }
+      }
+      // 定义全部在托管块里：随托管块整块复制，不单独取行
+      if (outside === 0) { continue; }
+      const why: string = this.syncBlocker(src, fromId);
+      if (why !== '') {
+        plan.blocker = why;
+        return plan;
+      }
+      for (const fl of fromLines) {
+        if (fl.inManagedBlock || !fl.isExport || fl.inCompound) { continue; }
+        if (src.lineNums.indexOf(fl.lineNum) < 0) { continue; }
+        if (inSrcBlock(fl.lineNum)) { continue; }
+        wanted.push(fl.lineNum);
+      }
+    }
+    // 复制了几种变量（同一个变量的几行只算一种）
+    let vars: number = 0;
+    for (const src of srcVars) {
+      for (const ln of src.lineNums) {
+        if (wanted.indexOf(ln) >= 0) { vars++; break; }
+      }
+    }
+    plan.vars = vars;
+    // 目标文件里一处 brew eval 行都没有时，源文件里写在托管块外面的官方 eval 行也复制
+    let wantBrew: boolean = true;
+    for (const fl of tLines) {
+      if (DevEnvPaths.isBrewEvalLine(fl.text)) { wantBrew = false; break; }
+    }
+    if (copyBlock && hasSrcBlock) {
+      const tTexts: string[] = [];
+      for (const fl of tLines) { tTexts.push(fl.text); }
+      const tRange: number[] = DevEnvPaths.managedBlockRange(tTexts);
+      const tLast: number = tRange[2] === 1 ? tRange[1] : tRange[1] - 1;
+      for (const src of srcVars) {
+        let plainOut: number = 0;
+        let inBlock: number = 0;
+        for (const fl of fromLines) {
+          if (!fl.isExport || src.lineNums.indexOf(fl.lineNum) < 0) { continue; }
+          if (inSrcBlock(fl.lineNum)) { inBlock++; } else if (!fl.inCompound) { plainOut++; }
+        }
+        // 旧版同步只给"定义全在托管块里、没有别的用户行"的变量按生效值拼行，值含 ~ 的不写；
+        // 按同样的范围去找，免得误删用户自己的行
+        if (inBlock === 0 || plainOut > 0 || src.value.includes('~')) { continue; }
+        if (this.syncBlocker(src, fromId) !== '') { continue; }
+        const generated: string = `export ${src.name}=${EnvFileModel.quoteExportValue(src.value)}`;
+        for (const fl of tLines) {
+          if (!fl.isExport || fl.inManagedBlock || fl.inCompound || fl.exportName !== src.name) { continue; }
+          if (tRange[0] >= 0 && fl.lineNum >= tRange[0] && fl.lineNum <= tLast) { continue; }
+          if (this.syncLineText(fl.text) === generated) { plan.drop.push(fl.lineNum); }
+        }
+      }
+    }
+    for (let i: number = 0; i < fromLines.length; i++) {
+      if (inSrcBlock(i)) {
+        if (i === srcRange[0]) {
+          for (let k: number = srcRange[0]; k <= srcLast; k++) { plan.block.push(this.syncLineText(fromLines[k].text)); }
+          // 源文件里的块缺结束标记：复制过去的那一块写成闭合的
+          if (srcRange[2] !== 1) { plan.block.push(DevEnvPaths.managedBlockEndMark()); }
+        }
+        continue;
+      }
+      const take: boolean = wanted.indexOf(i) >= 0 ||
+        (wantBrew && !fromLines[i].inManagedBlock && DevEnvPaths.isBrewEvalLine(fromLines[i].text));
+      if (!take) { continue; }
+      if (hasSrcBlock && i < srcRange[0]) {
+        plan.pre.push(this.syncLineText(fromLines[i].text));
+      } else {
+        plan.post.push(this.syncLineText(fromLines[i].text));
+      }
+    }
+    return plan;
+  }
+
+  /** 同步之后目标文件的全文。目标文件原有的行不动，只删掉 plan.drop 指定的行、写入 plan 里的内容：
+   *  · 托管块：目标文件里已经有托管块的话原位替换成源文件的那一块（位置不变，块里的行数可以不同）；
+   *    没有的话接在文件末尾，与前面的内容空一行
+   *  · 逐行复制的行：源文件里排在托管块前面的，插到目标文件托管块的前面（块前空着一行的，插在
+   *    那一行前面），保持它们和托管块的先后；其余的接在文件末尾。目标文件里没有托管块时按源文件
+   *    里的先后接在文件末尾（前面的行、托管块、后面的行）
+   *  新写入的行跟随目标文件的换行（CRLF 文件里写 CRLF 行）；文件结尾换行的有无不替它改，与保存同一口径 */
+  private syncOutput(raw: string, plan: SyncCopy): string {
+    const src: string[] = raw.split('\n');
+    const tRaw: string[] = [];
+    for (let i: number = 0; i < src.length; i++) {
+      if (plan.drop.indexOf(i) < 0) { tRaw.push(src[i]); }
+    }
+    const eol: string = EnvFileModel.fileEol(tRaw);
+    // 按换行结尾的文件，切出来的最后一段是空串：它不是一行，写回时再补上
+    const tailNewline: boolean = raw.length === 0 || raw.endsWith('\n');
+    let body: string[] = [];
+    for (let i: number = 0; i < tRaw.length - (tailNewline ? 1 : 0); i++) { body.push(tRaw[i]); }
+    const tRange: number[] = DevEnvPaths.managedBlockRange(tRaw);
+    // 在文件末尾接行（后面的行，或者目标文件里没有托管块时接在末尾的托管块）、而最后一行没有换行时：
+    // 接上去的行和它之间按目标文件的换行分开。只在末尾接行时补，文件末尾不多出换行
+    const appendTail: boolean = plan.post.length > 0 || (tRange[0] < 0 && plan.block.length > 0);
+    if (!tailNewline && appendTail && body.length > 0 && eol === '\r\n' &&
+      !body[body.length - 1].endsWith('\r')) {
+      body[body.length - 1] += '\r';
+    }
+    const put = (list: string[], lines: string[]): void => {
+      for (const l of lines) { list.push(eol === '\r\n' ? l + '\r' : l); }
+    };
+    const isBlank = (t: string): boolean => {
+      return t.replace(/\r$/, '') === '';
+    };
+    if (tRange[0] >= 0) {
+      if (plan.block.length > 0) {
+        // 原位替换：闭合的块到结束标记（tRange[1]）为止；缺结束标记的块到 tRange[1] 之前为止
+        const after: number = tRange[2] === 1 ? tRange[1] + 1 : tRange[1];
+        // 托管块在文件第一行时，文件开头的 BOM 在这一行上：换上新的一块时它还留在第一行
+        if (tRange[0] === 0 && body.length > 0 && body[0].charCodeAt(0) === 0xFEFF) {
+          plan.block[0] = '\uFEFF' + plan.block[0];
+        }
+        const kept: string[] = body.slice(0, tRange[0]);
+        put(kept, plan.block);
+        for (let i: number = after; i < body.length; i++) { kept.push(body[i]); }
+        body = kept;
+      }
+      if (plan.pre.length > 0) {
+        // 插到托管块前面；块的前一行空着时插在那一行前面，复制的行紧挨着托管块
+        let at: number = tRange[0];
+        if (at > 0 && isBlank(body[at - 1])) { at -= 1; }
+        if (at === 0 && body.length > 0 && body[0].charCodeAt(0) === 0xFEFF) {
+          // 托管块在文件第一行：文件开头的 BOM 挪到新插进去的第一行上
+          body[0] = body[0].substring(1);
+          plan.pre[0] = '\uFEFF' + plan.pre[0];
+        }
+        const keptPre: string[] = body.slice(0, at);
+        put(keptPre, plan.pre);
+        for (let i: number = at; i < body.length; i++) { keptPre.push(body[i]); }
+        body = keptPre;
+      }
+      put(body, plan.post);
+    } else {
+      put(body, plan.pre);
+      if (plan.block.length > 0) {
+        if (body.length > 0 && !isBlank(body[body.length - 1])) {
+          body.push(eol === '\r\n' ? '\r' : '');
+        }
+        put(body, plan.block);
+      }
+      put(body, plan.post);
+    }
+    // 文件的最后一行没有换行时写回后也不带：CRLF 文件里不能只剩一个 \r
+    if (!tailNewline && body.length > 0 && body[body.length - 1].endsWith('\r')) {
+      body[body.length - 1] = body[body.length - 1].substring(0, body[body.length - 1].length - 1);
+    }
+    let out: string = body.join('\n');
+    if (tailNewline) { out += '\n'; }
+    return out;
+  }
+
+  /** 这一条不能由 DevBox 同步的原因；返回 '' 表示可以（见 planSync）。
    *  · 定义里有 DevBox 不解析的写法（一行里定义了多个变量、值跨了多行）：不知道哪部分是这个
    *    变量的值，复制过去的是残缺的行。能解析的用户行和不解析的定义同时存在时也整条不同步：
    *    只复制用户行，目标文件里就没有不解析的那处定义，变量的值和源文件对不上
    *  · 没有顶层的用户行、只写在条件 / 循环 / 函数里：复制到目标文件顶层就丢了那段代码的条件。
    *    托管块里的定义不算用户行，所以"托管块里有 + 条件里也有"的同样不同步；完全没有用户行的
-   *    （只有托管块里的定义）不在此列，按生效值写一行
+   *    （只有托管块里的定义）不在此列：它随源文件的托管块整块复制（见 planSync）
    *  · 只有跟在同一行别的命令后面的定义（`cmd && export A=1`）：
    *  同样不复制，提示里说的是这一种 */
   private syncBlocker(src: VarItem, fromId: string): string {
@@ -1352,7 +1546,11 @@ export struct EnvManager {
     return '';
   }
 
-  /** 同步：把源文件变量追加写入目标文件（同名跳过），直接落盘并重载内存 */
+  /** 同步：让目标文件和源文件保持一致，并沿用同一套管理方式——直接落盘并重载内存。
+   *  源文件的托管块整块按原文复制到目标文件（目标文件里已有托管块的话原位更新），DevBox 工具目录的
+   *  PATH 行、brew 的 eval 行都在其中，在目标文件里同样只读；用户自己的变量，目标文件缺少的按原文
+   *  逐行复制，同名变量保留目标文件里的。目标文件是 ~/.zshrc 时不碰它的托管块（那一块由安装、卸载维护）。
+   *  目标文件里旧版同步写入的拼接行（与托管块里的定义重复，见 planSync）一并删除 */
   async doSync(): Promise<void> {
     if (this.syncFromId.length === 0 || this.syncTargetIds.length === 0) return;
     // 同步的是"文件里的变量"：源文件有未保存修改时列表值 ≠ 磁盘内容，照列表同步
@@ -1363,26 +1561,28 @@ export struct EnvManager {
     }
     const fromSi: SourceInfo | null = this.sourceById(this.syncFromId);
     if (fromSi === null) return;
-    // 同步复制的是源文件的**用户行**（逐字，按行号取自快照）：快照之后源文件在磁盘上变过
-    // （别的程序、DevBox 后台装完语言重写了托管块）时，行号对不上、内容也是旧的——
+    // 同步复制的是源文件的**原文**（逐字，取自快照）：快照之后源文件在磁盘上变过
+    // （别的程序、DevBox 后台装完语言重写了托管块）时，内容也是旧的——
     // 与保存同一口径，拦下让用户刷新（读不出同样按"变了"处理）
     if (this.diskChangedSinceLoad(fromSi)) {
       DevToast.show(`${fromSi.label} 已被其他程序修改，请刷新后再同步`);
       Logger.info(TAG, `sync aborted: ${fromSi.path} changed on disk after load`);
       return;
     }
-    const fromList: VarItem[] = this.getDisplayList(this.syncFromId);
+    const fromLines: FileLine[] = this.getFileLines(this.syncFromId);
     const targetIds: string[] = this.syncTargetIds.split(',');
     let totalAdded: number = 0;
+    let totalBlocks: number = 0;
+    let totalDrop: number = 0;
     let lastTarget: string = '';
 
-    // 先算出全部目标要追加的行并读出目标文件现稿（此时不改任何文件）：有不能同步的条目、
-    // 或目标文件读不完整时整次同步不执行，不会出现"第一个目标已写入、第二个才发现不行"
-    // 的半截结果
+    // 先算出全部目标文件要写的内容（此时不改任何文件）：有不能同步的条目、或目标文件读不完整时
+    // 整次同步不执行，不会出现"第一个目标已写入、第二个才发现不行"的半截结果
     const planTargets: SourceInfo[] = [];
-    const planRaw: string[] = [];
-    const planLines: string[][] = [];
-    const planCounts: number[] = [];
+    const planOut: string[] = [];
+    const planVars: number[] = [];
+    const planBlocks: boolean[] = [];
+    const planDrops: number[] = [];
     let blocker: string = '';
     for (const tid of targetIds) {
       if (tid.length === 0 || tid === this.syncFromId) continue;
@@ -1394,48 +1594,40 @@ export struct EnvManager {
         break;
       }
       const raw: string = this.readFileContent(tSi.path);
-      // 目标文件读不完整：追加后写回的是残缺内容（NUL 哨兵也会跟着进文件）
+      // 目标文件读不完整：写入后是残缺内容（NUL 哨兵也会跟着进文件）
       if (raw === SHORT_READ) {
         blocker = `同步失败：读取 ${tSi.label} 不完整，请重试`;
         break;
       }
-      // 目标里已有哪些变量按**刚读出的现稿**算：页面快照可能是旧的——
+      // 目标里已有哪些变量、有没有托管块按**刚读出的现稿**算：页面快照可能是旧的——
       // 别的程序在快照之后往目标文件写了同名变量，按旧快照判"缺失"就会再追加一条
       // 重复定义（同名多行在 shell 里逐行叠加生效，PATH 类变量会因此出现重复目录）
       const tLines: FileLine[] = EnvFileModel.parse(raw);
-      const existing: VarItem[] = EnvFileModel.listVariables(tLines);
-      // 目标缺失的变量 → 追加 export 行
-      const appendLines: string[] = [];
-      let count: number = 0;
-      for (const src of fromList) {
-        let found: boolean = false;
-        for (const t of existing) {
-          if (t.name === src.name) { found = true; break; }
-        }
-        if (found) continue;
-        const why: string = this.syncBlocker(src, this.syncFromId);
-        if (why !== '') {
-          blocker = why;
-          break;
-        }
-        const lines: string[] | null = this.syncExportLines(src, this.syncFromId);
-        if (lines === null) {
-          blocker = `「${src.name}」的值含 ~：DevBox 写入时会加引号，引号里的 ~ 不会展开，无法原样同步。请手动把这一项复制到目标文件`;
-          break;
-        }
-        for (const l of lines) { appendLines.push(l); }
-        count++;
+      const tRaw: string[] = raw.split('\n');
+      const tRange: number[] = DevEnvPaths.managedBlockRange(tRaw);
+      // 目标文件是 ~/.zshrc 时它的托管块不动：那一块由安装、卸载维护，不拿别的文件里的副本去替换
+      const plan: SyncCopy = this.planSync(fromLines, this.syncFromId, tLines, tSi.id !== 'zshrc');
+      if (plan.blocker !== '') {
+        blocker = plan.blocker;
+        break;
       }
-      if (blocker !== '') { break; }
-      // 要追加行、而目标文件末尾还有没写完的结构：追加的行会落进它里面，整次同步不执行
-      if (count > 0 && EnvFileModel.openTail(tLines) >= 0) {
+      // 目标文件里的托管块已经和源文件的一模一样：不用再写
+      if (plan.block.length > 0 && tRange[0] >= 0 && this.sameTexts(this.syncBlockTexts(tRaw), plan.block)) {
+        plan.block = [];
+      }
+      if (plan.vars === 0 && plan.pre.length === 0 && plan.post.length === 0 && plan.block.length === 0 && plan.drop.length === 0) continue;
+      // 要往文件末尾接行、而目标文件末尾还有没写完的结构：接上去的行会落进它里面，整次同步不执行
+      const atEnd: boolean = plan.post.length > 0 ||
+        (tRange[0] < 0 && plan.pre.length + plan.block.length > 0);
+      if (atEnd && EnvFileModel.openTail(tLines) >= 0) {
         blocker = this.openTailText(tSi.label, tLines, '同步');
         break;
       }
       planTargets.push(tSi);
-      planRaw.push(raw);
-      planLines.push(appendLines);
-      planCounts.push(count);
+      planOut.push(this.syncOutput(raw, plan));
+      planVars.push(plan.vars);
+      planBlocks.push(plan.block.length > 0);
+      planDrops.push(plan.drop.length);
     }
     if (blocker !== '') {
       DevToast.show(blocker);
@@ -1445,21 +1637,12 @@ export struct EnvManager {
 
     for (let k: number = 0; k < planTargets.length; k++) {
       const tSi: SourceInfo = planTargets[k];
-      const appendLines: string[] = planLines[k];
-      if (appendLines.length === 0) continue;
-
-      // 末尾追加 → 落盘。行尾跟随目标文件原有的写法（CRLF 文件追加 CRLF 行，混进 LF 行的
-      // 文件在部分编辑器里显示为断行异常），结尾换行的有无不替它改，与保存同一口径
-      // 和保存同一条规则：按多数行判断，不能因为有一行 CRLF 就按 CRLF 追加
-      const eol: string = EnvFileModel.fileEol(planRaw[k].split('\n'));
-      let out: string = planRaw[k];
-      const endsWithNewline: boolean = out.length === 0 || out.endsWith('\n');
-      if (out.length > 0 && !endsWithNewline) { out += eol; }
-      out += appendLines.join(eol) + (endsWithNewline ? eol : '');
       try {
-        this.writeFileSafe(tSi, out);
+        this.writeFileSafe(tSi, planOut[k]);
         this.loadSingleSource(tSi);
-        totalAdded += planCounts[k];
+        totalAdded += planVars[k];
+        if (planBlocks[k]) { totalBlocks++; }
+        totalDrop += planDrops[k];
         lastTarget = tSi.label;
       } catch (e) {
         DevToast.show(`同步失败：${tSi.label}`);
@@ -1471,9 +1654,20 @@ export struct EnvManager {
     // 同步可能新建目标文件（原「已失效」态）——重估 missing
     this.markMissing();
     this.refreshAll();
-    DevToast.ok(totalAdded > 0
-      ? `已同步 ${totalAdded} 个变量到 ${lastTarget}`
-      : '目标文件已包含全部变量，无需同步');
+    let msg: string = '目标文件已与源文件一致，无需同步';
+    if (totalAdded > 0 && totalBlocks > 0) {
+      msg = `已同步 ${totalAdded} 个变量和 DevBox 托管块到 ${lastTarget}`;
+    } else if (totalAdded > 0) {
+      msg = `已同步 ${totalAdded} 个变量到 ${lastTarget}`;
+    } else if (totalBlocks > 0) {
+      msg = `已同步 DevBox 托管块到 ${lastTarget}`;
+    } else if (totalDrop > 0) {
+      msg = `已更新 ${lastTarget}`;
+    }
+    if (totalDrop > 0) {
+      msg += `，删除 ${totalDrop} 行旧版本同步写入的值`;
+    }
+    DevToast.ok(msg);
   }
 
   // ─── 辅助 ─────────────────────────────────

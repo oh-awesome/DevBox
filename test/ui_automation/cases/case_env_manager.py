@@ -8,7 +8,8 @@ case_brew_priority.py 覆盖，这里不重复）：
   · 只写在条件 / 循环 / 函数里的定义只展示：不给编辑和删除，换值走「新增自己的定义」
     （在托管块之外追加一条自己的行，后出现的生效）；补了自己的定义以后仍不给删除
   · 定义里有 DevBox 不解析的写法（一行里定义多个变量等）的变量标「只读」，不给编辑
-  · 同步：把源文件里目标缺失的变量逐字复制到目标文件末尾（直接落盘）
+  · 同步：目标文件与源文件保持一致——源文件的 DevBox 托管块整块按原文复制过去（目标文件里已有
+    托管块的原位更新），目标文件缺少的变量逐字复制（直接落盘）；再同步一次不再写入
   · 文件末尾有没写完的结构时不往末尾追加新行，用 toast 说明原因
 
 操作走界面，断言走两类真值：
@@ -17,8 +18,8 @@ case_brew_priority.py 覆盖，这里不重复）：
               export 名。探针把判定结果写成 export 行放在 ~/.zshrc 开头读回（zshrc_probes），
               判定表达式里可以读任何文件（同步那一步查的是 ~/.bashrc）
 
-⚠ 本用例直接改写设备上真实的 ~/.zshrc；同步那一步还会改写 ~/.bashrc（目标文件缺失的变量
-  会被追加进去，含用户自己的变量）。开始前两个文件都备份到 *.devtest-bak-<时刻> 并逐字节
+⚠ 本用例直接改写设备上真实的 ~/.zshrc；同步那一步还会改写 ~/.bashrc（目标文件缺少的变量、
+  源文件的 DevBox 托管块会被写进去，含用户自己的变量）。开始前两个文件都备份到 *.devtest-bak-<时刻> 并逐字节
   核对，应用的备份文件（.zshrc.bak-devenv / .bashrc.bak-devenv）挪到 *.devtest-pre-<时刻>；
   结束时（finally，中途失败也走）两个文件整份从备份还原并逐字节核对——不靠界面逐项撤销。
   还原并核对通过，备份文件才删除；还原不了 / 核对不过则记 RESTORE FAIL、备份留在设备上
@@ -44,9 +45,12 @@ case_brew_priority.py 覆盖，这里不重复）：
   E4    打开编辑弹窗，字段都不改直接「保存」→ 页面不进入未保存态
   E5    上移：B 与相邻的 A 交换位置；保存后文件里 B 在 A 之前
   E6    删除 → 确认弹窗 → 保存后文件里不再有这个变量
-  E7    同步到 ~/.bashrc（弹窗默认目标）：toast「已同步 N 个变量到 ~/.bashrc」，
-        ~/.bashrc 里出现逐字复制的 A、B 两行。源文件里有 DevBox 不能同步的定义（用户自己
-        文件里的）时整次同步不执行——toast 点名的不是本用例的变量就如实记 SKIP
+  E7    同步到 ~/.bashrc（弹窗默认目标）：toast「已同步 …」，~/.bashrc 里出现逐字复制的 A、B 两行；
+        源文件（~/.zshrc）里有 DevBox 托管块时，~/.bashrc 里的托管块与源文件的逐行相同，A、B 两行
+        排在它后面；紧接着再同步一次，提示「无需同步」。源文件里有 DevBox 不能同步的定义（用户自己
+        文件里的）时整次同步不执行——toast 点名的不是本用例的变量就如实记 SKIP。
+        旧版同步写进目标文件的拼接值会被清掉，这一条没有用例：那一行的内容取决于源文件当时的值，
+        用例里事先写不出来
   E8a   夹具：只写在 if 里的定义（C）→ 详情标「写在条件 / 循环 / 函数里」，定义行标
         「条件 / 循环 / 函数里」；没有编辑和删除，只有「新增自己的定义」
   E8b   「新增自己的定义」填 9 → 保存后文件里多一条顶层的 export C='9'，条件里那一行原样保留
@@ -80,7 +84,7 @@ from core.mcp import McpClient
 # 路径校验、逐字节比较、整份替换文件的脚本片段也在那里（各用例共用）
 from case_brew_evalenv import (ASIDE_SCRIPT, UNASIDE_SCRIPT, BACKUP, TAG, run_script,  # noqa: F401
                                mcp_text, zshrc_vars, KEEP_SUFFIX, replace_file_script,
-                               path_arg as _path, same_files)
+                               path_arg as _path, same_files, same_output)
 import case_brew_priority as bp
 
 ROOT = os.path.dirname(_HERE)
@@ -194,6 +198,36 @@ def cond_brc_has(line: str) -> str:
 def cond_brc_same_as_backup() -> str:
     """「~/.bashrc 与本轮备份逐字节相同」的判定"""
     return same_files('~/.bashrc', '~/' + BRC_BAK_NAME)
+
+
+def cond_has_block(path: str) -> str:
+    """「文件里有 DevBox 托管块（起始、结束两条标记行都在）」的判定"""
+    return (f"grep -qxF '{bp.BLOCK_START}' {_path(path, '文件路径')} "
+            f"&& grep -qxF '{bp.BLOCK_END}' {_path(path, '文件路径')}")
+
+
+def block_lines_cmd(path: str) -> str:
+    """命令：把文件里的 DevBox 托管块（起始标记到结束标记，两条标记行也在内）按行取出来。
+    取不到标记的行号时什么都不输出：行号是空串时不能拿去做算术（zsh 里算式出错会中止整个脚本），
+    所以先判非空再取"""
+    p = _path(path, '文件路径')
+    start = f"$(grep -nF '{bp.BLOCK_START}' {p} | head -n 1 | cut -d: -f1)"
+    end = f"$(grep -nF '{bp.BLOCK_END}' {p} | head -n 1 | cut -d: -f1)"
+    return (f'{{ n={start}; m={end}; [ -n "$n" ] && [ -n "$m" ] '
+            f'&& tail -n +"$n" {p} | head -n $((m - n + 1)); }}')
+
+
+def cond_block_same() -> str:
+    """「~/.bashrc 里的 DevBox 托管块与 ~/.zshrc 里的逐行相同」的判定。两个文件里没有托管块时
+    两边都取不出内容，同样算相同——要不要按这一条下结论由调用方先看两个文件里有没有托管块"""
+    return same_output(block_lines_cmd('~/.zshrc'), block_lines_cmd('~/.bashrc'))
+
+
+def cond_brc_after_end(line: str) -> str:
+    """「~/.bashrc 里 line 这一行排在 DevBox 托管块的结束标记之后」的判定（行号取不到时不算成立）"""
+    at = f'"$(grep -nF \'{_plain(line, "变量行", spaces=True)}\' ~/.bashrc | head -n 1 | cut -d: -f1)"'
+    end = f'"$(grep -nF \'{bp.BLOCK_END}\' ~/.bashrc | head -n 1 | cut -d: -f1)"'
+    return f'[ -n {at} ] && [ -n {end} ] && [ {at} -gt {end} ]'
 
 
 def cmp_script(result: str, original: str, backup: str) -> str:
@@ -834,12 +868,39 @@ def main(workdir: str) -> int:
             shown = texts_with(dump.fresh_dump(workdir, 'em_e7t2'), TOAST_SYNCED, '无法', '不能', '不完整',
                                '已被其他程序修改', '失败')
         if any(TOAST_SYNCED in t for t in shown):
-            got = probes({'SA': cond_brc_has(f'export {VA}=1'), 'SB': cond_brc_has(f'export {VB}=2')})
+            # SA / SB：A、B 两行逐字复制；ZS：源文件里有 DevBox 托管块；有托管块时再看 BS（~/.bashrc 里
+            # 也有了）、SAME（两边逐行相同）、OA（A 那一行排在托管块后面——源文件里它排在托管块后面）
+            got = probes({'SA': cond_brc_has(f'export {VA}=1'), 'SB': cond_brc_has(f'export {VB}=2'),
+                          'ZS': cond_has_block('~/.zshrc'), 'BS': cond_has_block('~/.bashrc'),
+                          'SAME': cond_block_same(), 'OA': cond_brc_after_end(f'export {VA}=1')})
             resync()
-            ok = bool(got and 'SA' in got[0] and 'SB' in got[0])
+            hit = set(got[0]) if got else set()
+            ok = 'SA' in hit and 'SB' in hit and ('ZS' not in hit or {'BS', 'SAME', 'OA'} <= hit)
             # 说明里只列同步完成的提示：其余命中「不能 / 失败」的多半是详情区里的固定说明文字
             toast = [t for t in shown if TOAST_SYNCED in t][:1]
-            return ('PASS' if ok else 'FAIL'), f'弹窗摘要 {summary}；toast {toast}；~/.bashrc 实况 {got}（SA / SB = A、B 两行已逐字复制）'
+            note = (f'弹窗摘要 {summary}；toast {toast}；~/.bashrc 实况 {sorted(hit)}'
+                    f'（SA / SB = A、B 两行已逐字复制；ZS = 源文件里有托管块；有托管块时 BS / SAME / OA = '
+                    f'~/.bashrc 里的托管块与源文件逐行相同、A 那一行排在它后面）')
+            if not ok:
+                return 'FAIL', note
+            # 再同步一次：目标文件已经和源文件一致，不应再写入。提示约 2 秒即逝，没有拍到时不下结论；
+            # 拍到的是「已同步」才算不对（第一次同步之后两边还有不一致的地方）。
+            # 上一步的探针在 ~/.zshrc 开头留了结果行（它们是普通的 export），不先清掉的话，这一次同步
+            # 会把这些探针变量当作"目标文件缺少的变量"复制过去
+            probes({})
+            resync()
+            before2 = bp.remember_buttons(workdir, 'em_e7m2')
+            again = '再同步一次的提示没有拍到'
+            if (bp.click_button(dev, workdir, 'em_e7b', '同步', bp.TOOLBAR, settle=1.8)
+                    and bp.find_exact_in(dump.fresh_dump(workdir, 'em_e7dlg2'), '同步环境变量', DIALOG_REGION) is not None
+                    and bp.dialog_click(dev, workdir, 'em_e7go2', before2, '开始同步', settle=0.2)):
+                shown2 = texts_with(dump.fresh_dump(workdir, 'em_e7t3'), TOAST_SYNCED, '无需同步')
+                if any('无需同步' in t for t in shown2):
+                    again = '再同步一次提示「无需同步」'
+                elif any(TOAST_SYNCED in t for t in shown2):
+                    again = '再同步一次仍然提示「已同步」（第一次同步之后两边还有不一致的地方）'
+                    ok = False
+            return ('PASS' if ok else 'FAIL'), f'{note}；{again}'
         # 没有同步成：toast 点名的不是本用例的变量 = 用户文件里有 DevBox 不能同步的定义，
         # 整次同步不执行是设计行为；点名的是本用例的变量才算失败
         mine = [t for t in shown if any(n in t for n in (VA, VB, VN, VC, VL))]
